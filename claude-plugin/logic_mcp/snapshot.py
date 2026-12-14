@@ -1,0 +1,486 @@
+"""Read-only whole-project snapshot for Logic Pro 13.
+
+Joins three sources, because no single one is complete on Logic 13:
+  * arrangement window  -> track numbers, names, regions (live)
+  * Mixer window        -> fader dB, pan, mute/solo, inserts + bypass, sends, output, automation mode (live)
+  * saved ProjectData   -> stack parents, and the regions of tracks hidden in collapsed stacks (last save)
+
+It changes only what is on screen: it opens/resizes the Mixer, switches it between Tracks and All, and
+scrolls it (plug-in names exist in Accessibility only for strips that have been on screen at a readable
+size). It never touches a fader, plug-in, region, stack or save.
+
+ProjectData layout notes (format observations):
+  chunks    24-byte file header, then tag[4] reversed, head[24], u64 length, body; key = u32 head[6:10]
+  Envi      channel object: mixer order u16@82, name length u16@158, name@160, kind 0x0520 @0
+  Trak      key 4 = the arrangement's track list in order: channel object u32@8, stack depth u8@14
+  EvSq      16-byte rows, row[7]&0x80 = continuation. Key 4 in family 0x17 is the arrangement; row type
+            0x20 = MIDI/folder region, 0x24 = audio region: position u32@4, muted = row[12]&1,
+            second row: track number u16@4, third row: what it refers to
+  EvSq      family 1 = time signatures: position u32@4, denominator 2^row[11], numerator row[12]
+"""
+from __future__ import annotations
+
+import os
+import json
+import re
+import struct
+import time
+
+from .channels import ax, ax_logic as L, screen
+
+TRACK_RE = re.compile(r"^Track (\d+) [“\"](.*)[”\"](.*)$", re.S)
+
+
+def _chunks(data: bytes):
+    i = 24
+    while i + 36 <= len(data):
+        size = struct.unpack("<Q", data[i + 28:i + 36])[0]
+        if i + 36 + size > len(data):
+            raise ValueError(f"bad chunk length at {i}")
+        yield data[i:i + 4][::-1], data[i + 4:i + 28], data[i + 36:i + 36 + size]
+        i += 36 + size
+
+
+def read_file(project_data: str, sample_rate: float | None = None) -> dict:
+    """Tracks (with stack parents and regions) and mixer order from a saved ProjectData file."""
+    def u32(b, i):
+        return struct.unpack("<I", b[i:i + 4])[0]
+
+    def text(b, i):
+        n = struct.unpack("<H", b[i:i + 2])[0]
+        return b[i + 2:i + 2 + n].decode("utf-8", "replace"), i + 2 + n + n % 2
+
+    def events(b):
+        out: list[list[bytes]] = []
+        for i in range(0, len(b) - 15, 16):
+            row = b[i:i + 16]
+            if row[7] & 0x80 and out:
+                out[-1].append(row)
+            else:
+                out.append([row])
+        return out
+
+    with open(project_data, "rb") as f:
+        data = f.read()
+    env, order, rows, seqs, defs, audio, sig = {}, [], [], {}, {}, {}, []
+    for tag, head, body in _chunks(data):
+        key = u32(head, 6)
+        if tag == b"Envi" and len(body) > 162:
+            env[key] = text(body, 158)[0]
+            if body[:2] == b"\x20\x05":
+                order.append((struct.unpack("<H", body[82:84])[0], key))
+        elif tag == b"Trak" and key == 4 and len(body) >= 16:
+            rows.append((u32(body, 8), body[14]))
+        elif tag == b"EvSq" and head[2] == 0x17:
+            seqs[key] = body
+        elif tag == b"MSeq" and head[2] == 0x17:
+            defs[key] = body
+        elif tag == b"AuRg":
+            audio[(key, struct.unpack("<H", head[10:12])[0])] = body
+        elif tag == b"EvSq" and head[2] == 1 and key == 0:
+            for e in events(body):
+                if e[0][0] == 0x30 and len(e) >= 2 and e[0][12] > 0:
+                    first = not sig
+                    sig.append((38400 if first else u32(e[0], 4), e[0][12], 1 << e[0][11],
+                                0 if first else u32(e[1], 8)))
+
+    def position(p):
+        p += 3840                                  # regions count from one 4/4 bar earlier than signatures
+        at, num, den, bar0 = [x for x in sig if x[0] <= p][-1]
+        beat = 3840 // den
+        n, r = divmod(p - at, num * beat)
+        b, r = divmod(r, beat)
+        d, t = divmod(r, 240)
+        return f"{bar0 + n + 1}.{b + 1}.{d + 1}.{t + 1}"
+
+    regions: dict[int, list[dict]] = {}
+    for e in events(seqs.get(4, b"")):
+        if e[0][0] not in (0x20, 0x24) or len(e) < 3 or not sig:
+            continue
+        pos = u32(e[0], 4)
+        try:
+            x = {"start": position(pos)}
+        except IndexError:
+            continue
+        x["start_bar"], x["muted"] = int(x["start"].split(".")[0]), bool(e[0][12] & 1)
+        if e[0][0] == 0x20:
+            ref = u32(e[2], 0)
+            if ref in defs:
+                x["name"], after = text(defs[ref], 16)
+                x["end"] = position(pos + u32(defs[ref], after + 60))
+                x["end_bar"] = int(x["end"].split(".")[0])
+            inner = events(seqs.get(ref, b""))
+            x["type"] = "take folder" if any(i[0][0] in (0x20, 0x24) for i in inner) else "midi region"
+        else:
+            body = audio.get((u32(e[2], 12), u32(e[2], 8)))
+            x["type"] = "audio region"
+            if body:
+                x["name"] = text(body, 74)[0]
+                if sample_rate:
+                    x["length_seconds"] = round(u32(body, 22) / sample_rate, 3)
+        regions.setdefault(struct.unpack("<H", e[1][4:6])[0], []).append(x)
+    tracks, stack = [], []
+    for number, (oid, depth) in enumerate(rows, 1):
+        del stack[depth:]
+        tracks.append({"number": number, "name": env.get(oid), "object_id": oid, "depth": depth,
+                       "parent": stack[-1] if stack else None, "regions": regions.get(number, [])})
+        stack.append(number)
+    return {"tracks": tracks, "mixer_order": [(k, env[k]) for _, k in sorted(order)]}
+
+
+def write_json_exclusive(path: str, value: dict) -> str:
+    """Create a private JSON file without following or replacing an existing path."""
+    path = os.path.abspath(os.path.expanduser(path))
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    flags |= getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(value, f, ensure_ascii=False, indent=1)
+            f.write("\n")
+    except BaseException:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        raise
+    return path
+
+
+def project_data_path(win) -> str | None:
+    """ProjectData of the alternative named in the window title."""
+    import plistlib
+    from urllib.parse import unquote, urlparse
+    doc = ax.attr(win, "AXDocument")
+    if not doc:
+        return None
+    root = unquote(urlparse(str(doc)).path).rstrip("/")
+    alts = os.path.join(root, "Alternatives")
+    if not os.path.isdir(alts):
+        return None
+    ids = sorted(d for d in os.listdir(alts) if os.path.isfile(os.path.join(alts, d, "ProjectData")))
+    if len(ids) == 1:
+        return os.path.join(alts, ids[0], "ProjectData")
+    try:
+        with open(os.path.join(root, "Resources", "ProjectInformation.plist"), "rb") as f:
+            names = plistlib.load(f).get("VariantNames", {})
+    except (OSError, ValueError):
+        return None
+    title = str(ax.title(win) or "")
+    hits = [i for i in ids if f" - {names.get(str(int(i)))} - " in title]
+    return os.path.join(alts, hits[0], "ProjectData") if len(hits) == 1 else None
+
+
+def headers(win) -> list[dict]:
+    out, seen = [], set()
+    for item in L.track_items(win):
+        m = TRACK_RE.match(str(ax.desc(item) or ""))
+        if m and int(m.group(1)) not in seen:
+            seen.add(int(m.group(1)))
+            out.append({"number": int(m.group(1)), "name": m.group(2), "item": item,
+                        "state": m.group(3).strip(", ")})
+    return out
+
+
+_POS = r"(?:(\d+) bars? ?)(?:(\d+) beats? ?)?(?:(\d+) divisions? ?)?(?:(\d+) ticks? ?)?"
+_START, _END = re.compile("starts at " + _POS), re.compile("ends at " + _POS)
+_KIND = re.compile(r", (MIDI region|Audio region|Take folder|Take|[A-Z][\w -]{2,30})\. ")
+
+
+def _pos(m):
+    """'bar.beat.division.tick', each counted from 1 the way Logic's position display does."""
+    return ".".join(str(int(g) if g else 1) for g in m.groups()) if m else None
+
+
+def read_regions(win) -> dict[int, list[dict]]:
+    """Regions by track number. A lane belongs to the header at the same height: on Logic 13 the lane's
+    own description can name a different track."""
+    rows = {}
+    for item in L.track_items(win):
+        m, r = TRACK_RE.match(str(ax.desc(item) or "")), screen.element_rect(item)
+        if m and r:
+            rows[round(r[1])] = int(m.group(1))
+    out: dict[int, list[dict]] = {}
+    for lane in ax.children(L.tracks_area(win)):
+        r = screen.element_rect(lane)
+        number = rows.get(round(r[1])) if r else None
+        if number is None:
+            continue
+        for el in ax.children(lane):
+            hlp = str(ax.attr(el, "AXHelp") or "")
+            start = _START.search(hlp)
+            if not start:
+                continue
+            name, muted = str(ax.desc(el) or ""), False
+            if name.endswith(", muted"):
+                name, muted = name[:-7], True
+            end, kind = _END.search(hlp), _KIND.search(hlp)
+            out.setdefault(number, []).append({
+                "name": name, "start": _pos(start), "end": _pos(end), "start_bar": int(start.group(1)),
+                "end_bar": int(end.group(1)) if end else None,
+                "length": str(ax.attr(el, "AXSizeDescription") or "").strip() or None,
+                "muted": muted, "type": kind.group(1).lower() if kind else None})
+    for v in out.values():
+        v.sort(key=lambda x: [int(n) for n in x["start"].split(".")])
+    return out
+
+
+def _mixer_window(root):
+    return next((w for w in ax.windows(root) if " - Mixer" in str(ax.title(w) or "")), None)
+
+
+def _open_mixer(root):
+    import ApplicationServices as AS
+    import Quartz
+    win = _mixer_window(root)
+    opened = win is None
+    if opened:
+        ax.press_menu(root, "Window", "Open Mixer")
+        for _ in range(30):
+            time.sleep(0.2)
+            win = _mixer_window(root)
+            if win is not None:
+                break
+    if win is None:
+        raise RuntimeError("the Mixer window did not open")
+    b = Quartz.CGDisplayBounds(Quartz.CGMainDisplayID())
+    for name, kind, val in (("AXPosition", AS.kAXValueCGPointType, Quartz.CGPoint(46, 31)),
+                            ("AXSize", AS.kAXValueCGSizeType,
+                             Quartz.CGSize(b.size.width - 46, b.size.height - 31))):
+        AS.AXUIElementSetAttributeValue(win, name, AS.AXValueCreate(kind, val))
+    time.sleep(0.6)
+    return win, opened
+
+
+def _view(mixer, want: str | None = None) -> str | None:
+    """The Mixer's Single/Tracks/All view; switches it when `want` is given."""
+    now = None
+    for b in ax.find_all(mixer, lambda e: ax.role(e) == "AXRadioButton", max_depth=12, limit=20):
+        name = ax.desc(b) or ax.title(b)
+        if name in ("Single", "Tracks", "All"):
+            if ax.value(b):
+                now = name
+            if name == want and not ax.value(b):
+                ax.press(b)
+                time.sleep(1.0)
+    return now
+
+
+def _strip_area(mixer):
+    return next((e for e in ax.find_all(mixer, lambda e: ax.role(e) == "AXLayoutArea", max_depth=6)
+                 if ax.desc(e) == "Mixer"), None)
+
+
+def _number(text):
+    t = str(text or "").replace("−", "-").replace("dB", "").replace(",", ".").strip()
+    if t in ("-∞", "-inf"):
+        return None
+    try:
+        return float(t)
+    except ValueError:
+        return None
+
+
+def read_strip(el) -> dict:
+    """One mixer strip. Slots are classified by neighbours and geometry, not by child order."""
+    s: dict = {"name": None}
+    groups, knobs, fx_y, empty_sends = [], [], [], []
+    for c in ax.children(el):
+        role, desc = ax.role(c), str(ax.desc(c) or "")
+        hlp = str(ax.attr(c, "AXHelp") or "")
+        if desc == "name":
+            s["name"] = ax.value(c)
+        elif desc in ("mute", "solo"):
+            s[desc] = ax.value(c) == "on"
+        elif desc == "volume fader":
+            s["volume_text"] = ax.attr(c, "AXValueDescription")
+            s["volume_db"] = _number(s["volume_text"])
+        elif desc in ("pan", "stereo pan"):
+            s["pan"], s["pan_kind"] = _number(ax.attr(c, "AXValueDescription")), desc
+        elif role == "AXButton" and desc == "send button":
+            empty_sends.append(screen.element_rect(c)[1])
+        elif desc == "send knob":
+            knobs.append((screen.element_rect(c)[1], ax.attr(c, "AXValueDescription")))
+        elif desc == "track stack":
+            s["is_stack"] = True
+        elif hlp.startswith("Output slot"):
+            s["output"] = None if desc == "output" else desc
+        elif hlp.startswith("Audio Effect slot"):
+            fx_y.append(screen.element_rect(c)[1])
+        elif desc == "input" or hlp.startswith("Input slot"):
+            s["input_y"], s["input"] = screen.element_rect(c)[1], None if desc == "input" else desc
+        elif role == "AXGroup":
+            kids = {ax.desc(k): ax.value(k) for k in ax.children(c)}
+            if "automation" in kids:
+                mode, _, rest = desc.partition(",")
+                s["automation_mode"], s["automation_enabled"] = mode, "enabled" in rest
+            elif "bypass" in kids:
+                groups.append((screen.element_rect(c)[1], desc, not kids["bypass"]))
+    sends, inserts = [], []
+    for y, name, on in sorted(groups):
+        knob = next((v for ky, v in knobs if abs(ky - y) < 6), None)
+        if knob is not None:
+            bus = re.sub(r"^B (\d+)$", r"Bus \1", name)
+            # Rows increase downwards. Include holes above this destination,
+            # excluding the trailing button Logic exposes for adding a send.
+            slot = len(sends) + 1 + sum(row < y - 6 for row in empty_sends)
+            sends.append({"slot": slot, "bus": bus, "level_text": knob,
+                          "level_db": _number(knob), "enabled": on})
+        else:
+            inserts.append({"y": y, "name": name, "enabled": on})
+    s["sends"], s["inserts"] = sends, inserts
+    s["sends_complete"] = len(sends) == len(knobs)
+    return s
+
+
+def read_mixer(root, pid: int, win, view: str, only=None) -> tuple[list[dict], bool]:
+    """Every strip of one Mixer view in order, or just those at the positions `only(names)` returns."""
+    import Quartz
+    _view(win, view)
+    area = _strip_area(win)
+    if area is None:
+        raise RuntimeError("the Mixer publishes no strips")
+    r = screen.element_rect(win)
+    strips, got = ax.children(area), {}
+    names = [ax.value(ax.find(e, role_="AXTextField", desc_="name", max_depth=1)) for e in strips]
+    wanted = set(range(len(strips)) if only is None else only(names))
+    pt = Quartz.CGPoint(r[0] + r[2] / 2, r[1] + r[3] - 28)      # the name row: scrolls, edits nothing
+
+    def scroll(dx):
+        # A scroll goes to the window under the pointer, so that is what has to be Logic's. Frontmost is
+        # asked for but not required: a pending macOS dialog elsewhere on screen can hold it.
+        L.raise_app(root, win, pid, timeout=1.0)
+        if not L.owns_point(pid, pt.x, pt.y):
+            raise RuntimeError("another window covers the Mixer's name row; nothing was scrolled")
+        back = Quartz.CGEventGetLocation(Quartz.CGEventCreate(None))
+        Quartz.CGWarpMouseCursorPosition(pt)
+        time.sleep(0.1)
+        ev = Quartz.CGEventCreateScrollWheelEvent(None, Quartz.kCGScrollEventUnitPixel, 2, 0, int(dx))
+        Quartz.CGEventSetLocation(ev, pt)
+        Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
+        time.sleep(0.5)
+        Quartz.CGWarpMouseCursorPosition(back)
+
+    scroll(100000)
+    for _ in range(200):
+        for i, el in enumerate(strips):
+            x = screen.element_rect(el)
+            if i in wanted and i not in got and x[0] >= r[0] + 70 and x[0] + x[2] <= r[0] + r[2]:
+                got[i] = read_strip(el)
+        if len(got) == len(wanted):
+            break
+        before = screen.element_rect(strips[0])[0]
+        scroll(-(r[2] - 250))
+        if screen.element_rect(strips[0])[0] == before:
+            break
+    scroll(100000)
+    # The Input/Instrument row sits at one y on every strip: a plug-in there is the instrument,
+    # above it a MIDI effect, below it an audio effect.
+    ys = sorted(s["input_y"] for s in got.values() if s.get("input_y"))
+    row = ys[len(ys) // 2] if ys else None
+    for s in got.values():
+        s.pop("input_y", None)
+        fx, midi, inst = [], [], None
+        for p in s.pop("inserts"):
+            y = p.pop("y")
+            if row is not None and abs(y - row) < 6:
+                inst = p
+            elif row is not None and y < row:
+                midi.append(p)
+            else:
+                fx.append({"slot": len(fx) + 1, **p})
+        s["instrument"], s["midi_fx"], s["inserts"] = inst, midi, fx
+    return [got.get(i, {"name": names[i], "unread": True}) for i in range(len(strips))], len(got) == len(wanted)
+
+
+def _pair(left: list, right: list) -> dict[int, int]:
+    """Positions in `left` -> positions in `right` for two lists in the same order. Equal names pair up;
+    so does an equally long run of differing names between them (a track whose strip is named otherwise)."""
+    from difflib import SequenceMatcher
+    out = {}
+    for tag, a1, a2, b1, b2 in SequenceMatcher(None, left, right, autojunk=False).get_opcodes():
+        if tag == "equal" or (tag == "replace" and a2 - a1 == b2 - b1):
+            out.update(zip(range(a1, a2), range(b1, b2)))
+    return out
+
+
+def take(root, pid: int) -> dict:
+    started = time.time()
+    win = L.main_window(root)
+    if win is None or not L.tracks_area(win):
+        raise RuntimeError("no arrangement window is open")
+    warnings: list[str] = []
+    heads, live = headers(win), read_regions(win)
+    path, saved, saved_at = project_data_path(win), None, None
+    if path:
+        try:
+            import plistlib
+            with open(os.path.join(os.path.dirname(path), "MetaData.plist"), "rb") as f:
+                rate = plistlib.load(f).get("SampleRate")
+            saved = read_file(path, rate)
+            saved_at = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(os.path.getmtime(path)))
+        except (OSError, ValueError, struct.error) as e:
+            warnings.append(f"ProjectData could not be read: {e}")
+    mixer, opened = _open_mixer(root)
+    view = _view(mixer)
+    try:
+        strips, complete = read_mixer(root, pid, mixer, "Tracks")
+        pair = _pair([h["name"] for h in heads], [s["name"] for s in strips])
+        # Stereo Out is the last track but sits after the auxes in the Mixer.
+        for i, h in enumerate(heads):
+            if i not in pair:
+                same = [j for j, s in enumerate(strips) if s["name"] == h["name"] and j not in pair.values()]
+                if len(same) == 1:
+                    pair[i] = same[0]
+        tracks = [{"number": h["number"], "name": h["name"], "state": h["state"], "hidden_in_stack": False,
+                   "regions": live.get(h["number"], []),
+                   "strip": {"mixer_position": pair[i] + 1, **strips[pair[i]]} if i in pair else None}
+                  for i, h in enumerate(heads)]
+        by_number = {t["number"]: t for t in tracks}
+        match = saved is not None and len(saved["tracks"]) >= len(tracks) and all(
+            t["number"] <= len(saved["tracks"]) and
+            saved["tracks"][t["number"] - 1]["name"] is not None and
+            saved["tracks"][t["number"] - 1]["name"]
+            in (t["name"], (t["strip"] or {}).get("name")) for t in tracks)
+        if match:
+            hidden = [f for f in saved["tracks"] if f["number"] not in by_number]
+            where: dict[int, int] = {}
+
+            def positions(names):
+                p = _pair([n for _, n in saved["mixer_order"]], names)
+                at = {oid: p.get(i) for i, (oid, _) in enumerate(saved["mixer_order"])}
+                where.update({f["number"]: at[f["object_id"]] for f in hidden
+                              if at.get(f["object_id"]) is not None})
+                return set(where.values())
+
+            every, done = read_mixer(root, pid, mixer, "All", positions) if hidden else ([], True)
+            complete = complete and done
+            for f in hidden:
+                j = where.get(f["number"])
+                tracks.append({"number": f["number"], "name": f["name"], "state": "", "hidden_in_stack": True,
+                               "regions": f["regions"], "regions_source": "last save",
+                               "strip": every[j] if j is not None else None})
+            tracks.sort(key=lambda t: t["number"])
+            for t, f in zip(tracks, saved["tracks"]):
+                t["depth"], t["stack_parent"] = f["depth"], f["parent"]
+        else:
+            warnings.append("the saved track list differs from the live one (or is unreadable), so stack "
+                            "parents and tracks in collapsed stacks are omitted; save and run again")
+    finally:
+        if view:
+            _view(mixer, view)
+        if opened:
+            ax.press(ax.attr(mixer, "AXCloseButton"))
+    if not complete:
+        warnings.append("some mixer strips could not be brought on screen; they are marked unread")
+    missing = [t["number"] for t in tracks if t["strip"] is None]
+    if missing:
+        warnings.append(f"no mixer strip matched for tracks {missing}")
+    renamed = [t["number"] for t in tracks if t["strip"] and t["strip"].get("name") != t["name"]]
+    used = set(pair.values())
+    return {"project": str(ax.title(win)), "taken_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "seconds": round(time.time() - started, 1), "project_last_saved": saved_at,
+            "stack_parents": "from the last save; track list matches the live one" if match else None,
+            "hidden_tracks": [t["number"] for t in tracks if t["hidden_in_stack"]],
+            "strip_name_differs": renamed, "warnings": warnings, "tracks": tracks,
+            "other_strips": [{"mixer_position": j + 1, **s} for j, s in enumerate(strips) if j not in used]}
