@@ -1183,11 +1183,15 @@ def logic_snapshot(
     Mixer window. Regions of tracks hidden in collapsed stacks come from the last save."""
     global _snapshot
     if action == "take":
+        _snapshot = None
         pid = _pid()
         if not pid or _win() is None:
             reason, fix = _why_no_win()
             return fail("snapshot", reason, fix=fix)
-        if _playing():
+        playing = _playing()
+        if playing is None:
+            return fail("snapshot", "cannot verify stopped transport", fix="check transport readback first")
+        if playing:
             return fail("snapshot", "transport is running", fix="stop playback first: automation moves faders while it plays")
         try:
             _snapshot = snapshot.take(ax.app(pid), pid)

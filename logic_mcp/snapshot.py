@@ -79,7 +79,7 @@ def read_file(project_data: str, sample_rate: float | None = None) -> dict:
             audio[(key, struct.unpack("<H", head[10:12])[0])] = body
         elif tag == b"EvSq" and head[2] == 1 and key == 0:
             for e in events(body):
-                if e[0][0] == 0x30 and len(e) >= 2 and e[0][12] > 0:
+                if e[0][0] == 0x30 and len(e) >= 2 and e[0][12] > 0 and e[0][11] <= 11:
                     first = not sig
                     sig.append((38400 if first else u32(e[0], 4), e[0][12], 1 << e[0][11],
                                 0 if first else u32(e[1], 8)))
@@ -158,7 +158,7 @@ def project_data_path(win) -> str | None:
     alts = os.path.join(root, "Alternatives")
     if not os.path.isdir(alts):
         return None
-    ids = sorted(d for d in os.listdir(alts) if os.path.isfile(os.path.join(alts, d, "ProjectData")))
+    ids = sorted(d for d in os.listdir(alts) if d.isdecimal() and os.path.isfile(os.path.join(alts, d, "ProjectData")))
     if len(ids) == 1:
         return os.path.join(alts, ids[0], "ProjectData")
     try:
@@ -354,12 +354,14 @@ def read_mixer(root, pid: int, win, view: str, only=None) -> tuple[list[dict], b
             raise RuntimeError("another window covers the Mixer's name row; nothing was scrolled")
         back = Quartz.CGEventGetLocation(Quartz.CGEventCreate(None))
         Quartz.CGWarpMouseCursorPosition(pt)
-        time.sleep(0.1)
-        ev = Quartz.CGEventCreateScrollWheelEvent(None, Quartz.kCGScrollEventUnitPixel, 2, 0, int(dx))
-        Quartz.CGEventSetLocation(ev, pt)
-        Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
-        time.sleep(0.5)
-        Quartz.CGWarpMouseCursorPosition(back)
+        try:
+            time.sleep(0.1)
+            ev = Quartz.CGEventCreateScrollWheelEvent(None, Quartz.kCGScrollEventUnitPixel, 2, 0, int(dx))
+            Quartz.CGEventSetLocation(ev, pt)
+            Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
+            time.sleep(0.5)
+        finally:
+            Quartz.CGWarpMouseCursorPosition(back)
 
     scroll(100000)
     for _ in range(200):
@@ -411,7 +413,15 @@ def take(root, pid: int) -> dict:
         raise RuntimeError("no arrangement window is open")
     warnings: list[str] = []
     heads, live = headers(win), read_regions(win)
-    path, saved, saved_at = project_data_path(win), None, None
+    if not heads:
+        raise RuntimeError("Logic did not expose any track headers")
+    if not live:
+        warnings.append("No live regions found. The arrangement may be empty or inaccessible.")
+    path, saved, saved_at = None, None, None
+    try:
+        path = project_data_path(win)
+    except (OSError, ValueError, AttributeError, TypeError):
+        warnings.append("Could not determine the saved project alternative")
     if path:
         try:
             import plistlib
@@ -419,8 +429,11 @@ def take(root, pid: int) -> dict:
                 rate = plistlib.load(f).get("SampleRate")
             saved = read_file(path, rate)
             saved_at = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(os.path.getmtime(path)))
-        except (OSError, ValueError, struct.error) as e:
-            warnings.append(f"ProjectData could not be read: {e}")
+        except (OSError, ValueError, struct.error, AttributeError, TypeError, IndexError):
+            warnings.append("Could not read saved project data")
+    existing = _mixer_window(root)
+    if existing and str(ax.title(existing)).rsplit(" - Mixer", 1)[0] != str(ax.title(win)).rsplit(" - Tracks", 1)[0]:
+        raise RuntimeError("Close the other project’s Mixer before taking a snapshot")
     mixer, opened = _open_mixer(root)
     view = _view(mixer)
     try:

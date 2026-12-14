@@ -52,3 +52,13 @@ def test_malformed_chunk_length_is_rejected(tmp_path):
 
     with pytest.raises(ValueError, match="bad chunk length"):
         read_file(str(project))
+
+
+def test_unreadable_live_headers_do_not_produce_empty_success(monkeypatch):
+    from logic_mcp import snapshot
+    monkeypatch.setattr(snapshot.L, "main_window", lambda _: object())
+    monkeypatch.setattr(snapshot.L, "tracks_area", lambda _: object())
+    monkeypatch.setattr(snapshot.L, "track_items", lambda _: [])
+    monkeypatch.setattr(snapshot.ax, "children", lambda _: [])
+    with pytest.raises(RuntimeError, match="track headers"):
+        snapshot.take(object(), 123)
