@@ -181,13 +181,24 @@ def list_regions(win, track: int | None = None) -> list[dict]:
     area = tracks_area(win)
     if area is None:
         return []
+    # Logic Pro 13: lane descriptions can be shifted several rows from the regions they
+    # hold; the lane's y is correct. Name a lane by the track header that shares its y.
+    heads = {}
+    for item in track_items(win):
+        hr = screen.element_rect(item)
+        if hr is not None:
+            heads[round(hr[1])] = str(ax.desc(item) or "")
     out = []
     for lane in region_items(area):
-        m = TRACK_RE.match(str(ax.desc(lane) or ""))
+        lr = screen.element_rect(lane)
+        if heads and (lr is None or round(lr[1]) not in heads):
+            continue                                  # the blank lane below the last track
+        lane_desc = heads[round(lr[1])] if heads else str(ax.desc(lane) or "")
+        m = TRACK_RE.match(lane_desc)
         idx = int(m.group(1)) if m else None
         if track is not None and idx != track:
             continue
-        lane_name = m.group(2) if m else str(ax.desc(lane) or "")
+        lane_name = m.group(2) if m else lane_desc
         for r in ax.children(lane):
             if ax.role(r) not in ("AXLayoutItem", "AXImage", "AXGroup"):
                 continue
