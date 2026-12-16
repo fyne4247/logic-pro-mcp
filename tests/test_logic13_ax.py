@@ -32,15 +32,23 @@ def test_regions_are_filed_under_the_header_at_the_same_height(monkeypatch):
     area = node("AXGroup", "Tracks contents", kids=[
         node("AXLayoutArea", "Track 2 “Bass”", 100, [node("AXLayoutItem", "verse", 100)]),
         node("AXLayoutArea", "Track 3 “Keys”", 120, [node("AXLayoutItem", "riff", 120)]),
-        node("AXLayoutArea", "Track 4 “Pad”", 140, [node("AXLayoutItem", "stray", 140)])])
+        node("AXLayoutArea", "Track 4 “Pad”", 140, [node("AXLayoutItem", "stray", 140)]),
+        node("AXLayoutArea", "Track 5 “Drums”", None, [node("AXLayoutItem", "intro")]),
+        node("AXLayoutArea", "Track 6 “Piano”", 180, [node("AXLayoutItem", "outro")])])
     monkeypatch.setattr(ax, "children", lambda el: el["kids"])
     monkeypatch.setattr(ax, "role", lambda el: el["role"])
     monkeypatch.setattr(ax, "desc", lambda el: el["desc"])
     monkeypatch.setattr(ax, "title", lambda el: None)
     monkeypatch.setattr(ax, "attr", lambda el, name: None)
-    monkeypatch.setattr(screen, "element_rect", lambda el: (0.0, float(el["y"]), 10.0, 20.0))
+    monkeypatch.setattr(screen, "element_rect",
+                        lambda el: (0.0, float(el["y"]), 10.0, 20.0) if el["y"] is not None else None)
     monkeypatch.setattr(ax_logic, "tracks_header", lambda win: header)
     monkeypatch.setattr(ax_logic, "tracks_area", lambda win: area)
 
-    got = [(r["track"], r["track_name"], r["name"]) for r in ax_logic.list_regions("win")]
-    assert got == [(1, "Vocal", "verse"), (2, "Bass", "riff")]
+    regions = ax_logic.list_regions("win")
+    assert [(r["track"], r["track_name"], r["name"], r["visible"]) for r in regions] == [
+        (1, "Vocal", "verse", True), (2, "Bass", "riff", True),
+        (5, "Drums", "intro", False), (6, "Piano", "outro", False)]
+    assert regions[2]["screen"] is None
+    assert regions[3]["screen"] is None
+    assert ax_logic.list_regions("win", track=5) == [regions[2]]

@@ -191,9 +191,8 @@ def list_regions(win, track: int | None = None) -> list[dict]:
     out = []
     for lane in region_items(area):
         lr = screen.element_rect(lane)
-        if heads and (lr is None or round(lr[1]) not in heads):
-            continue                                  # the blank lane below the last track
-        lane_desc = heads[round(lr[1])] if heads else str(ax.desc(lane) or "")
+        header_desc = heads.get(round(lr[1])) if lr is not None else None
+        lane_desc = header_desc if header_desc is not None else str(ax.desc(lane) or "")
         m = TRACK_RE.match(lane_desc)
         idx = int(m.group(1)) if m else None
         if track is not None and idx != track:
@@ -206,6 +205,10 @@ def list_regions(win, track: int | None = None) -> list[dict]:
             if not name:
                 continue
             rect = screen.element_rect(r)
+            # Offscreen tracks can lose their header altogether. Keep named regions
+            # without geometry on those lanes, while ignoring the visible blank lane.
+            if heads and header_desc is None and (m is None or rect is not None):
+                continue
             out.append({
                 "track": idx,
                 "track_name": lane_name,
