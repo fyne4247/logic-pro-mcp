@@ -208,11 +208,12 @@ def read_regions(win) -> dict[int, list[dict]]:
         if number is None:
             continue
         for el in ax.children(lane):
+            name = str(ax.desc(el) or ax.title(el) or "")
             hlp = str(ax.attr(el, "AXHelp") or "")
             start = _START.search(hlp)
-            if start is None and ax.role(el) != "AXLayoutItem":
+            if start is None and (not name or ax.role(el) not in ("AXLayoutItem", "AXImage", "AXGroup")):
                 continue
-            name, muted = str(ax.desc(el) or ax.title(el) or ""), False
+            muted = False
             if name.endswith(", muted"):
                 name, muted = name[:-7], True
             end, kind = _END.search(hlp), _KIND.search(hlp)

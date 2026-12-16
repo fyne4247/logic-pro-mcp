@@ -28,7 +28,11 @@ def test_take_reports_partial_region_timing_and_ambiguous_strips(monkeypatch):
         {"role": "AXLayoutArea", "y": 40, "children": [
             {"role": "AXLayoutItem", "desc": "Unknown take, muted"},
             {"role": "AXLayoutItem", "desc": "Other take", "AXHelp": "No position available"},
-            {"role": "AXButton", "desc": "Unrelated element"},
+            {"role": "AXImage", "title": "Image region"},
+            {"role": "AXGroup", "title": "Take folder, muted",
+             "AXHelp": "Folder, Take folder. starts at unknown position"},
+            {"role": "AXGroup"},
+            {"role": "AXButton", "title": "Unrelated control"},
         ]},
     ]}
     strip_names = ["B", "A", "Aux 1", "Aux 2", "Stereo Out"]
@@ -56,7 +60,8 @@ def test_take_reports_partial_region_timing_and_ambiguous_strips(monkeypatch):
         ("Verse", 3), ("Chorus", 9)]
     assert [(region["name"], region["start"], region["start_bar"], region["muted"])
             for region in partial["regions"]] == [
-        ("Unknown take", None, None, True), ("Other take", None, None, False)]
+        ("Unknown take", None, None, True), ("Other take", None, None, False),
+        ("Image region", None, None, False), ("Take folder", None, None, True)]
     assert empty["regions"] == []
     assert all(track["strip"] is None for track in (readable, partial, empty))
     assert output["strip"]["mixer_position"] == 5
