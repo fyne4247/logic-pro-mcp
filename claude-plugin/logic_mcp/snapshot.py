@@ -20,6 +20,7 @@ ProjectData layout notes (format observations):
 """
 from __future__ import annotations
 
+from collections import Counter
 import os
 import json
 import re
@@ -194,14 +195,14 @@ def _pos(m):
 
 def read_regions(win) -> dict[int, list[dict]]:
     """Regions by track number. A lane belongs to the header at the same height: on Logic 13 the lane's
-    own description can name a different track."""
+    own description can name a different track. Unavailable timing is reported as null."""
     rows = {}
     for item in L.track_items(win):
         m, r = TRACK_RE.match(str(ax.desc(item) or "")), screen.element_rect(item)
         if m and r:
             rows[round(r[1])] = int(m.group(1))
     out: dict[int, list[dict]] = {}
-    for lane in ax.children(L.tracks_area(win)):
+    for lane in L.region_items(L.tracks_area(win)):
         r = screen.element_rect(lane)
         number = rows.get(round(r[1])) if r else None
         if number is None:
@@ -209,19 +210,21 @@ def read_regions(win) -> dict[int, list[dict]]:
         for el in ax.children(lane):
             hlp = str(ax.attr(el, "AXHelp") or "")
             start = _START.search(hlp)
-            if not start:
+            if start is None and ax.role(el) != "AXLayoutItem":
                 continue
-            name, muted = str(ax.desc(el) or ""), False
+            name, muted = str(ax.desc(el) or ax.title(el) or ""), False
             if name.endswith(", muted"):
                 name, muted = name[:-7], True
             end, kind = _END.search(hlp), _KIND.search(hlp)
             out.setdefault(number, []).append({
-                "name": name, "start": _pos(start), "end": _pos(end), "start_bar": int(start.group(1)),
+                "name": name, "start": _pos(start), "end": _pos(end),
+                "start_bar": int(start.group(1)) if start else None,
                 "end_bar": int(end.group(1)) if end else None,
                 "length": str(ax.attr(el, "AXSizeDescription") or "").strip() or None,
                 "muted": muted, "type": kind.group(1).lower() if kind else None})
-    for v in out.values():
-        v.sort(key=lambda x: [int(n) for n in x["start"].split(".")])
+    for regions in out.values():
+        regions.sort(key=lambda r: (r["start"] is None, [int(n) for n in r["start"].split(".")]
+                                    if r["start"] else []))
     return out
 
 
@@ -395,15 +398,34 @@ def read_mixer(root, pid: int, win, view: str, only=None) -> tuple[list[dict], b
     return [got.get(i, {"name": names[i], "unread": True}) for i in range(len(strips))], len(got) == len(wanted)
 
 
-def _pair(left: list, right: list) -> dict[int, int]:
-    """Positions in `left` -> positions in `right` for two lists in the same order. Equal names pair up;
-    so does an equally long run of differing names between them (a track whose strip is named otherwise)."""
-    from difflib import SequenceMatcher
-    out = {}
-    for tag, a1, a2, b1, b2 in SequenceMatcher(None, left, right, autojunk=False).get_opcodes():
-        if tag == "equal" or (tag == "replace" and a2 - a1 == b2 - b1):
-            out.update(zip(range(a1, a2), range(b1, b2)))
-    return out
+def _pair(left: list[str | None], right: list[str | None]) -> dict[int, int]:
+    """Match track and mixer positions using unique names and the order between them."""
+    left_counts, right_counts = Counter(left), Counter(right)
+    right_unique = {name: j for j, name in enumerate(right) if name and right_counts[name] == 1}
+    pairs = {i: right_unique[name] for i, name in enumerate(left)
+             if name in right_unique and left_counts[name] == 1}
+    if list(pairs.values()) != sorted(pairs.values()):
+        return pairs  # Reordered anchors rule out any positional inference.
+
+    bounds = [(-1, -1), *pairs.items(), (len(left), len(right))]
+    for (a, b), (end_a, end_b) in zip(bounds, bounds[1:]):
+        left_gap, right_gap = left[a + 1:end_a], right[b + 1:end_b]
+        if len(left_gap) == len(right_gap) and all(
+            x and y and (x == y or (left_counts[x] == 1 and right_counts[y] == 1
+                                  and x not in right_counts and y not in left_counts))
+            for x, y in zip(left_gap, right_gap)
+        ):
+            pairs.update(zip(range(a + 1, end_a), range(b + 1, end_b)))
+            continue
+
+        # Extra strips are allowed. Shared names must have the same count and order
+        # before occurrences of those names can be paired within this gap.
+        shared = (set(left_gap) & set(right_gap)) - {None, ""}
+        left_matches = [i for i in range(a + 1, end_a) if left[i] in shared]
+        right_matches = [j for j in range(b + 1, end_b) if right[j] in shared]
+        if [left[i] for i in left_matches] == [right[j] for j in right_matches]:
+            pairs.update(zip(left_matches, right_matches))
+    return pairs
 
 
 def take(root, pid: int) -> dict:
@@ -417,6 +439,10 @@ def take(root, pid: int) -> dict:
         raise RuntimeError("Logic did not expose any track headers")
     if not live:
         warnings.append("No live regions found. The arrangement may be empty or inaccessible.")
+    unknown_timing = sorted(number for number, regions in live.items()
+                            if any(region["start"] is None for region in regions))
+    if unknown_timing:
+        warnings.append(f"Could not read region timing for some regions on tracks {unknown_timing}.")
     path, saved, saved_at = None, None, None
     try:
         path = project_data_path(win)
@@ -439,12 +465,6 @@ def take(root, pid: int) -> dict:
     try:
         strips, complete = read_mixer(root, pid, mixer, "Tracks")
         pair = _pair([h["name"] for h in heads], [s["name"] for s in strips])
-        # Stereo Out is the last track but sits after the auxes in the Mixer.
-        for i, h in enumerate(heads):
-            if i not in pair:
-                same = [j for j, s in enumerate(strips) if s["name"] == h["name"] and j not in pair.values()]
-                if len(same) == 1:
-                    pair[i] = same[0]
         tracks = [{"number": h["number"], "name": h["name"], "state": h["state"], "hidden_in_stack": False,
                    "regions": live.get(h["number"], []),
                    "strip": {"mixer_position": pair[i] + 1, **strips[pair[i]]} if i in pair else None}
