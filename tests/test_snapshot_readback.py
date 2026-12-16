@@ -18,6 +18,7 @@ def test_take_reports_partial_region_timing_and_ambiguous_strips(monkeypatch):
     track_names = ["A", "A", "A", "Stereo Out"]
     headers = [{"desc": f'Track {number} "{name}"', "y": number * 20}
                for number, name in enumerate(track_names, 1)]
+    del headers[2]["y"]
     area = {"children": [
         {"role": "AXLayoutArea", "y": 20, "children": [
             {"role": "AXLayoutItem", "desc": "Chorus",
@@ -34,6 +35,17 @@ def test_take_reports_partial_region_timing_and_ambiguous_strips(monkeypatch):
             {"role": "AXGroup"},
             {"role": "AXButton", "title": "Unrelated control"},
         ]},
+        {"role": "AXLayoutArea", "desc": 'Track 2 "Stale label"', "children": [
+            {"role": "AXLayoutItem", "desc": "Bridge",
+             "AXHelp": "Bridge, Audio region. starts at 5 bars ends at 8 bars"},
+        ]},
+        {"role": "AXLayoutArea", "y": 60, "desc": 'Track 3 "Unknown height"', "children": [
+            {"role": "AXImage", "title": "Unpositioned audio"},
+        ]},
+        {"role": "AXLayoutArea", "desc": "Blank lane", "children": [
+            {"role": "AXButton", "title": "Unrelated control"},
+        ]},
+        {"role": "AXLayoutArea", "y": 80},
     ]}
     strip_names = ["B", "A", "Aux 1", "Aux 2", "Stereo Out"]
     strips = [{"name": name, "volume_db": index} for index, name in enumerate(strip_names)]
@@ -46,7 +58,8 @@ def test_take_reports_partial_region_timing_and_ambiguous_strips(monkeypatch):
     monkeypatch.setattr(snapshot.ax, "title", lambda element: element.get("title"))
     monkeypatch.setattr(snapshot.ax, "role", lambda element: element.get("role"))
     monkeypatch.setattr(snapshot.ax, "attr", lambda element, name: element.get(name))
-    monkeypatch.setattr(snapshot.screen, "element_rect", lambda element: (0, element["y"], 10, 20))
+    monkeypatch.setattr(snapshot.screen, "element_rect",
+                        lambda element: (0, element["y"], 10, 20) if "y" in element else None)
     monkeypatch.setattr(snapshot, "project_data_path", lambda _: None)
     monkeypatch.setattr(snapshot, "_mixer_window", lambda _: None)
     monkeypatch.setattr(snapshot, "_open_mixer", lambda _: (object(), False))
@@ -67,4 +80,17 @@ def test_take_reports_partial_region_timing_and_ambiguous_strips(monkeypatch):
     assert output["strip"]["mixer_position"] == 5
     assert [strip["name"] for strip in result["other_strips"]] == strip_names[:-1]
     assert any("region timing" in warning and "[2]" in warning for warning in result["warnings"])
+    assert any("2 populated region lanes" in warning for warning in result["warnings"])
+    assert readable["regions_complete"] is True
+    assert empty["regions_complete"] is False
+    assert output["regions_complete"] is True
+    assert [(lane["label"], lane["regions"][0]["start_bar"]) for lane in result["unmapped_region_lanes"]] == [
+        ('Track 2 "Stale label"', 5), ('Track 3 "Unknown height"', None)]
     assert "no mixer strip matched for tracks [1, 2, 3]" in result["warnings"]
+
+    from logic_mcp import server
+
+    monkeypatch.setattr(server, "_snapshot", result)
+    cached = server.logic_snapshot.__wrapped__
+    assert cached(action="regions", track=3)["regions_complete"] is False
+    assert cached(action="tracks")["tracks"][2]["regions_complete"] is False

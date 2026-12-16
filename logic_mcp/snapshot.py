@@ -193,20 +193,23 @@ def _pos(m):
     return ".".join(str(int(g) if g else 1) for g in m.groups()) if m else None
 
 
-def read_regions(win) -> dict[int, list[dict]]:
-    """Regions by track number. A lane belongs to the header at the same height: on Logic 13 the lane's
-    own description can name a different track. Unavailable timing is reported as null."""
+def read_regions(win) -> tuple[dict[int, list[dict]], list[dict]]:
+    """Regions by track number and populated lanes that could not be assigned.
+
+    A lane belongs to the header at the same height because its description can name a different
+    track on Logic 13. Unavailable timing is reported as null.
+    """
     rows = {}
     for item in L.track_items(win):
         m, r = TRACK_RE.match(str(ax.desc(item) or "")), screen.element_rect(item)
         if m and r:
             rows[round(r[1])] = int(m.group(1))
     out: dict[int, list[dict]] = {}
+    unmapped: list[dict] = []
     for lane in L.region_items(L.tracks_area(win)):
         r = screen.element_rect(lane)
         number = rows.get(round(r[1])) if r else None
-        if number is None:
-            continue
+        regions = out.setdefault(number, []) if number is not None else []
         for el in ax.children(lane):
             name = str(ax.desc(el) or ax.title(el) or "")
             hlp = str(ax.attr(el, "AXHelp") or "")
@@ -217,16 +220,18 @@ def read_regions(win) -> dict[int, list[dict]]:
             if name.endswith(", muted"):
                 name, muted = name[:-7], True
             end, kind = _END.search(hlp), _KIND.search(hlp)
-            out.setdefault(number, []).append({
+            regions.append({
                 "name": name, "start": _pos(start), "end": _pos(end),
                 "start_bar": int(start.group(1)) if start else None,
                 "end_bar": int(end.group(1)) if end else None,
                 "length": str(ax.attr(el, "AXSizeDescription") or "").strip() or None,
                 "muted": muted, "type": kind.group(1).lower() if kind else None})
+        if number is None and regions:
+            unmapped.append({"label": str(ax.desc(lane) or "") or None, "regions": regions})
     for regions in out.values():
         regions.sort(key=lambda r: (r["start"] is None, [int(n) for n in r["start"].split(".")]
                                     if r["start"] else []))
-    return out
+    return out, unmapped
 
 
 def _mixer_window(root):
@@ -285,10 +290,24 @@ def _number(text):
         return None
 
 
+def _is_input_slot(desc, help_text):
+    return desc == "input" or help_text.startswith("Input slot")
+
+
+def _input_row(strip) -> float | None:
+    for child in ax.children(strip):
+        if _is_input_slot(ax.desc(child), str(ax.attr(child, "AXHelp") or "")):
+            rect = screen.element_rect(child)
+            if rect is not None:
+                return rect[1]
+    return None
+
+
 def read_strip(el) -> dict:
     """One mixer strip. Slots are classified by neighbours and geometry, not by child order."""
     s: dict = {"name": None}
-    groups, knobs, fx_y, empty_sends = [], [], [], []
+    groups, knobs, empty_sends = [], [], []
+    empty_fx = set()
     for c in ax.children(el):
         role, desc = ax.role(c), str(ax.desc(c) or "")
         hlp = str(ax.attr(c, "AXHelp") or "")
@@ -310,9 +329,12 @@ def read_strip(el) -> dict:
         elif hlp.startswith("Output slot"):
             s["output"] = None if desc == "output" else desc
         elif hlp.startswith("Audio Effect slot"):
-            fx_y.append(screen.element_rect(c)[1])
-        elif desc == "input" or hlp.startswith("Input slot"):
-            s["input_y"], s["input"] = screen.element_rect(c)[1], None if desc == "input" else desc
+            rect = screen.element_rect(c)
+            if rect is not None:
+                empty_fx.add(rect[1])
+        elif _is_input_slot(desc, hlp):
+            rect = screen.element_rect(c)
+            s["input_y"], s["input"] = rect[1] if rect is not None else None, None if desc == "input" else desc
         elif role == "AXGroup":
             kids = {ax.desc(k): ax.value(k) for k in ax.children(c)}
             if "automation" in kids:
@@ -333,6 +355,7 @@ def read_strip(el) -> dict:
         else:
             inserts.append({"y": y, "name": name, "enabled": on})
     s["sends"], s["inserts"] = sends, inserts
+    s["empty_fx_rows"] = sorted(empty_fx)
     s["sends_complete"] = len(sends) == len(knobs)
     return s
 
@@ -348,6 +371,7 @@ def read_mixer(root, pid: int, win, view: str, only=None) -> tuple[list[dict], b
     strips, got = ax.children(area), {}
     names = [ax.value(ax.find(e, role_="AXTextField", desc_="name", max_depth=1)) for e in strips]
     wanted = set(range(len(strips)) if only is None else only(names))
+    input_rows, checked_reference = [], set()
     pt = Quartz.CGPoint(r[0] + r[2] / 2, r[1] + r[3] - 28)      # the name row: scrolls, edits nothing
 
     def scroll(dx):
@@ -370,22 +394,39 @@ def read_mixer(root, pid: int, win, view: str, only=None) -> tuple[list[dict], b
     scroll(100000)
     for _ in range(200):
         for i, el in enumerate(strips):
+            read_requested = i in wanted and i not in got
+            find_reference = only is not None and not input_rows and i not in wanted and i not in checked_reference
+            if not (read_requested or find_reference):
+                continue
             x = screen.element_rect(el)
-            if i in wanted and i not in got and x[0] >= r[0] + 70 and x[0] + x[2] <= r[0] + r[2]:
+            if x is None or x[0] < r[0] + 70 or x[0] + x[2] > r[0] + r[2]:
+                continue
+            if read_requested:
                 got[i] = read_strip(el)
-        if len(got) == len(wanted):
+                input_y = got[i].get("input_y")
+            else:
+                checked_reference.add(i)
+                input_y = _input_row(el)
+            if input_y is not None:
+                input_rows.append(input_y)
+        if len(got) == len(wanted) and (only is None or input_rows or not any(s["inserts"] for s in got.values())):
             break
-        before = screen.element_rect(strips[0])[0]
+        anchor = next(((el, rect[0]) for el in strips if (rect := screen.element_rect(el)) is not None), None)
+        if anchor is None:
+            break
+        el, before = anchor
         scroll(-(r[2] - 250))
-        if screen.element_rect(strips[0])[0] == before:
+        after = screen.element_rect(el)
+        if after is not None and after[0] == before:
             break
     scroll(100000)
     # The Input/Instrument row sits at one y on every strip: a plug-in there is the instrument,
     # above it a MIDI effect, below it an audio effect.
-    ys = sorted(s["input_y"] for s in got.values() if s.get("input_y"))
-    row = ys[len(ys) // 2] if ys else None
+    input_rows.sort()
+    row = input_rows[len(input_rows) // 2] if input_rows else None
     for s in got.values():
         s.pop("input_y", None)
+        empty_fx = s.pop("empty_fx_rows")
         fx, midi, inst = [], [], None
         for p in s.pop("inserts"):
             y = p.pop("y")
@@ -394,7 +435,9 @@ def read_mixer(root, pid: int, win, view: str, only=None) -> tuple[list[dict], b
             elif row is not None and y < row:
                 midi.append(p)
             else:
-                fx.append({"slot": len(fx) + 1, **p})
+                # Each empty audio effect row above this plug-in occupies a physical slot.
+                slot = len(fx) + 1 + sum(empty_y < y - 6 for empty_y in empty_fx)
+                fx.append({"slot": slot, **p})
         s["instrument"], s["midi_fx"], s["inserts"] = inst, midi, fx
     return [got.get(i, {"name": names[i], "unread": True}) for i in range(len(strips))], len(got) == len(wanted)
 
@@ -435,11 +478,15 @@ def take(root, pid: int) -> dict:
     if win is None or not L.tracks_area(win):
         raise RuntimeError("no arrangement window is open")
     warnings: list[str] = []
-    heads, live = headers(win), read_regions(win)
+    heads = headers(win)
     if not heads:
         raise RuntimeError("Logic did not expose any track headers")
-    if not live:
+    live, unmapped = read_regions(win)
+    if not any(live.values()) and not unmapped:
         warnings.append("No live regions found. The arrangement may be empty or inaccessible.")
+    if unmapped:
+        warnings.append(f"Could not match {len(unmapped)} populated region lanes to tracks. "
+                        "Region counts may be incomplete.")
     unknown_timing = sorted(number for number, regions in live.items()
                             if any(region["start"] is None for region in regions))
     if unknown_timing:
@@ -468,6 +515,7 @@ def take(root, pid: int) -> dict:
         pair = _pair([h["name"] for h in heads], [s["name"] for s in strips])
         tracks = [{"number": h["number"], "name": h["name"], "state": h["state"], "hidden_in_stack": False,
                    "regions": live.get(h["number"], []),
+                   "regions_complete": h["number"] in live and h["number"] not in unknown_timing,
                    "strip": {"mixer_position": pair[i] + 1, **strips[pair[i]]} if i in pair else None}
                   for i, h in enumerate(heads)]
         by_number = {t["number"]: t for t in tracks}
@@ -517,4 +565,5 @@ def take(root, pid: int) -> dict:
             "stack_parents": "from the last save; track list matches the live one" if match else None,
             "hidden_tracks": [t["number"] for t in tracks if t["hidden_in_stack"]],
             "strip_name_differs": renamed, "warnings": warnings, "tracks": tracks,
+            "unmapped_region_lanes": unmapped,
             "other_strips": [{"mixer_position": j + 1, **s} for j, s in enumerate(strips) if j not in used]}

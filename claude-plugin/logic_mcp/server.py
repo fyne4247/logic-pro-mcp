@@ -1220,15 +1220,18 @@ def logic_snapshot(
             rows.append({"number": x["number"], "name": x["name"], "parent": x.get("stack_parent"),
                          "db": s.get("volume_text"), "pan": s.get("pan"), "mute": s.get("mute"),
                          "output": s.get("output"), "inserts": len(s.get("inserts") or []),
-                         "sends": len(s.get("sends") or []), "regions": len(x["regions"])})
+                         "sends": len(s.get("sends") or []), "regions": len(x["regions"]),
+                         "regions_complete": x.get("regions_complete")})
         return ok("snapshot", taken_at=_snapshot["taken_at"], tracks=rows)
     if action == "other_strips":
         return ok("snapshot", taken_at=_snapshot["taken_at"], strips=_snapshot["other_strips"])
     hit = next((x for x in _snapshot["tracks"] if x["number"] == track), None)
     if hit is None:
         return fail("snapshot", f"no track number {track} in the snapshot")
-    return ok("snapshot", taken_at=_snapshot["taken_at"], **({"track": hit} if action == "track" else
-                                                 {"number": track, "name": hit["name"], "regions": hit["regions"]}))
+    if action == "track":
+        return ok("snapshot", taken_at=_snapshot["taken_at"], track=hit)
+    return ok("snapshot", taken_at=_snapshot["taken_at"], number=track, name=hit["name"],
+              regions=hit["regions"], regions_complete=hit.get("regions_complete"))
 
 
 @mcp.resource("logic://regions")
