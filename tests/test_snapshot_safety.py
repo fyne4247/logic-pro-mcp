@@ -1,9 +1,13 @@
 import json
+import plistlib
 import struct
 
 import pytest
 
 from logic_mcp.snapshot import read_file, write_json_exclusive
+
+
+MISSING_METADATA = object()
 
 
 def _chunk(tag: bytes, head: bytes, body: bytes) -> bytes:
@@ -17,7 +21,8 @@ def _snapshot_records(tag, key, body, family=0):
     return _chunk(tag, bytes(head), bytes(body))
 
 
-def _snapshot_project(tmp_path, region_ticks, signatures=((38400, 4, 0),), *, audio=False):
+def _snapshot_project(tmp_path, region_ticks, signatures=((38400, 4, 0),), *,
+                      audio=False, definition="full", samples=48000):
     data = bytearray(24)
     for i, name in enumerate((b"Parent", b"Hidden"), 1):
         channel = bytearray(160 + len(name))
@@ -41,17 +46,18 @@ def _snapshot_project(tmp_path, region_ticks, signatures=((38400, 4, 0),), *, au
         signature_rows += event
     data += _snapshot_records(b"EvSq", 0, signature_rows, family=1)
 
-    if audio:
+    if audio and definition == "full":
         sample = bytearray(82)
-        struct.pack_into("<I", sample, 22, 48000)
+        struct.pack_into("<I", sample, 22, samples)
         struct.pack_into("<H", sample, 74, 6)
         sample[76:82] = b"Pickup"
         data += _snapshot_records(b"AuRg", 80, sample)
-    else:
-        midi = bytearray(88)
+    elif not audio and definition != "missing":
+        midi = bytearray(88 if definition == "full" else 24)
         struct.pack_into("<H", midi, 16, 6)
         midi[18:24] = b"Pickup"
-        struct.pack_into("<I", midi, 84, 3840)
+        if definition == "full":
+            struct.pack_into("<I", midi, 84, 3840)
         data += _snapshot_records(b"MSeq", 80, midi, family=0x17)
 
     region_rows = bytearray()
@@ -104,11 +110,31 @@ def test_saved_regions_do_not_infer_a_meter_across_an_unreadable_change(tmp_path
     assert [region["start"] for region in regions] == ["2.4.4.240", None, None, "4.1.1.1"]
 
 
-def test_snapshot_warns_about_unknown_saved_timing_on_hidden_tracks(monkeypatch, tmp_path):
-    from logic_mcp import snapshot
+@pytest.mark.parametrize(("audio", "tick", "rate", "definition", "samples", "complete"), [
+    (False, 30720, None, "full", 48000, False),
+    (False, 34560, None, "full", 48000, True),
+    pytest.param(False, 34560, MISSING_METADATA, "full", 48000, True, id="midi-without-metadata"),
+    (False, 34560, None, "missing", 48000, False),
+    (False, 34560, None, "truncated", 48000, False),
+    (True, 34560, None, "full", 48000, False),
+    pytest.param(True, 34560, MISSING_METADATA, "full", 48000, False, id="audio-without-metadata"),
+    (True, 34560, 0, "full", 48000, False),
+    (True, 34560, -48000, "full", 48000, False),
+    (True, 34560, "invalid", "full", 48000, False),
+    (True, 34560, float("inf"), "full", 48000, False),
+    (True, 34560, 48000, "missing", 48000, False),
+    (True, 34560, 48000, "full", 0, False),
+    (True, 34560, 48000, "full", 48000, True),
+    (True, 34560, 48000, "full", 1, True),
+    (True, 30720, 48000, "full", 48000, False),
+])
+def test_saved_region_timing_requires_a_start_and_extent(monkeypatch, tmp_path, audio, tick, rate,
+                                                         definition, samples, complete):
+    from logic_mcp import server, snapshot
 
-    path = _snapshot_project(tmp_path, [30720])
-    (tmp_path / "MetaData.plist").write_bytes(b'<plist version="1.0"><dict/></plist>')
+    path = _snapshot_project(tmp_path, [tick], audio=audio, definition=definition, samples=samples)
+    if rate is not MISSING_METADATA:
+        (tmp_path / "MetaData.plist").write_bytes(plistlib.dumps({} if rate is None else {"SampleRate": rate}))
     monkeypatch.setattr(snapshot.L, "main_window", lambda _: object())
     monkeypatch.setattr(snapshot.L, "tracks_area", lambda _: object())
     monkeypatch.setattr(snapshot, "headers", lambda _: [{"number": 1, "name": "Parent", "state": "",
@@ -133,9 +159,25 @@ def test_snapshot_warns_about_unknown_saved_timing_on_hidden_tracks(monkeypatch,
     track = result["tracks"][1]
     assert track["hidden_in_stack"] is True
     assert track["regions_source"] == "last save"
-    assert track["regions"][0]["start_tick"] == 30720
-    assert track["regions_complete"] is False
-    assert any("saved region timing" in warning and "[2]" in warning for warning in result["warnings"])
+    region = track["regions"][0]
+    assert region["start_tick"] == tick
+    assert track["regions_complete"] is complete
+    assert any("saved region timing" in warning and "[2]" in warning for warning in result["warnings"]) is not complete
+    if rate is MISSING_METADATA:
+        assert any("sample-rate metadata" in warning for warning in result["warnings"])
+    if audio and definition == "full":
+        assert region["length_samples"] == samples
+        if isinstance(rate, (int, float)) and 0 < rate < float("inf") and samples:
+            assert region["length_seconds"] == pytest.approx(samples / rate)
+        else:
+            assert region.get("length_seconds") is None
+    if not audio and definition == "full":
+        assert region["end_tick"] == tick + 3840
+
+    monkeypatch.setattr(server, "_snapshot", result)
+    cached = server.logic_snapshot.__wrapped__(action="regions", track=2)
+    assert cached["regions_complete"] is complete
+    assert cached["regions"] == [region]
 
 
 def test_snapshot_file_is_private_and_does_not_replace_existing_file(tmp_path):

@@ -22,7 +22,7 @@ def test_strip_pairing_uses_only_unambiguous_matches(tracks, strips, expected):
     ("10.1.1.1", "3.1.1.1", None, False),
 ])
 def test_region_timing_requires_ordered_musical_endpoints(start, end, size_description, complete):
-    assert snapshot._live_timing_complete({"start": start, "end": end, "length": size_description}) is complete
+    assert snapshot._has_ordered_region_end({"start": start, "end": end, "length": size_description}) is complete
 
 
 def test_take_reports_partial_region_timing_and_ambiguous_strips(monkeypatch):

@@ -36,6 +36,16 @@ SIGNATURE_BAR_ONE_TICK = 38400
 REGION_SIGNATURE_OFFSET = 3840
 
 
+def _positive_finite_number(value) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    return number if 0 < number < math.inf else None
+
+
 def _chunks(data: bytes):
     i = 24
     while i + 36 <= len(data):
@@ -48,6 +58,8 @@ def _chunks(data: bytes):
 
 def read_file(project_data: str, sample_rate: float | None = None) -> dict:
     """Tracks (with stack parents and regions) and mixer order from a saved ProjectData file."""
+    rate = _positive_finite_number(sample_rate)
+
     def u32(b, i):
         return struct.unpack("<I", b[i:i + 4])[0]
 
@@ -119,19 +131,25 @@ def read_file(project_data: str, sample_rate: float | None = None) -> dict:
         x["start"], x["start_bar"] = position(pos)
         if e[0][0] == 0x20:
             ref = u32(e[2], 0)
-            if ref in defs:
-                x["name"], after = text(defs[ref], 16)
-                x["end_tick"] = pos + u32(defs[ref], after + 60)
-                x["end"], x["end_bar"] = position(x["end_tick"])
+            definition = defs.get(ref, b"")
+            if len(definition) >= 18:
+                x["name"], after = text(definition, 16)
+                if len(definition) >= after + 64:
+                    x["end_tick"] = pos + u32(definition, after + 60)
+                    x["end"], x["end_bar"] = position(x["end_tick"])
             inner = events(seqs.get(ref, b""))
             x["type"] = "take folder" if any(i[0][0] in (0x20, 0x24) for i in inner) else "midi region"
         else:
-            body = audio.get((u32(e[2], 12), u32(e[2], 8)))
+            body = audio.get((u32(e[2], 12), u32(e[2], 8)), b"")
             x["type"] = "audio region"
-            if body:
+            if len(body) >= 76:
                 x["name"] = text(body, 74)[0]
-                if sample_rate:
-                    x["length_seconds"] = round(u32(body, 22) / sample_rate, 3)
+            if len(body) >= 26:
+                x["length_samples"] = u32(body, 22)
+                if rate is not None:
+                    seconds = _positive_finite_number(x["length_samples"] / rate)
+                    if seconds is not None:
+                        x["length_seconds"] = round(seconds, 3) or seconds
         regions.setdefault(struct.unpack("<H", e[1][4:6])[0], []).append(x)
     tracks, stack = [], []
     for number, (oid, depth) in enumerate(rows, 1):
@@ -624,12 +642,17 @@ def _pair(left: list[str | None], right: list[str | None], *, allow_renamed: boo
     return pairs
 
 
-def _live_timing_complete(region: dict) -> bool:
-    # Keep the size description as text. It does not verify an exact musical end position.
-    start, end = region["start"], region["end"]
+def _has_ordered_region_end(region: dict) -> bool:
+    start, end = region.get("start"), region.get("end")
     if start is None or end is None:
         return False
     return tuple(map(int, start.split("."))) <= tuple(map(int, end.split(".")))
+
+
+def _saved_timing_complete(region: dict) -> bool:
+    return region.get("start") is not None and (
+        _has_ordered_region_end(region) or _positive_finite_number(region.get("length_seconds")) is not None
+    )
 
 
 def _stack_is_collapsed(item) -> bool:
@@ -670,7 +693,7 @@ def take(root, pid: int) -> dict:
         warnings.append(f"Could not match {len(unmapped)} populated region lanes to tracks. "
                         "Region counts may be incomplete.")
     unknown_timing = sorted(number for number, regions in live.items()
-                            if not all(_live_timing_complete(region) for region in regions))
+                            if not all(_has_ordered_region_end(region) for region in regions))
     if unknown_timing:
         warnings.append(f"Could not read region timing for some regions on tracks {unknown_timing}.")
     path, saved, saved_at = None, None, None
@@ -679,10 +702,15 @@ def take(root, pid: int) -> dict:
     except (OSError, ValueError, AttributeError, TypeError):
         warnings.append("Could not determine the saved project alternative")
     if path:
+        import plistlib
+
+        rate = None
         try:
-            import plistlib
             with open(os.path.join(os.path.dirname(path), "MetaData.plist"), "rb") as f:
                 rate = plistlib.load(f).get("SampleRate")
+        except (OSError, ValueError, AttributeError, TypeError):
+            warnings.append("Could not read the saved project's sample-rate metadata.")
+        try:
             saved = read_file(path, rate)
             saved_at = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(os.path.getmtime(path)))
         except (OSError, ValueError, struct.error, AttributeError, TypeError, IndexError):
@@ -758,9 +786,7 @@ def take(root, pid: int) -> dict:
             for f in hidden:
                 j = where.get(f["number"])
                 saved_regions = f["regions"]
-                timing_complete = all(region.get("start") is not None
-                                      and ("end" not in region or region["end"] is not None)
-                                      for region in saved_regions)
+                timing_complete = all(_saved_timing_complete(region) for region in saved_regions)
                 if not timing_complete:
                     unknown_saved_timing.append(f["number"])
                 tracks.append({"number": f["number"], "name": f["name"], "state": "", "hidden_in_stack": True,
