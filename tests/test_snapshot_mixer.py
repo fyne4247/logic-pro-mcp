@@ -37,7 +37,7 @@ def test_mixer_read_calibrates_and_keeps_physical_insert_slots(monkeypatch, refe
         nonlocal viewport
         viewport = 0 if delta > 0 else 300
 
-    monkeypatch.setattr(snapshot, "_view", lambda *_: None)
+    monkeypatch.setattr(snapshot, "_view", lambda *_: "All")
     monkeypatch.setattr(snapshot, "_strip_area", lambda _: area)
     monkeypatch.setattr(snapshot.L, "raise_app", lambda *_, **__: True)
     monkeypatch.setattr(snapshot.L, "owns_point", lambda *_: True)
@@ -74,3 +74,73 @@ def test_mixer_read_calibrates_and_keeps_physical_insert_slots(monkeypatch, refe
     ]
     assert wanted[1]["name"] == "Reference"
     assert wanted[1].get("unread", False) is selective
+
+
+@pytest.mark.parametrize("scenario", ["no_hidden", "hidden", "ambiguous", "unavailable", "unknown_original_view"])
+def test_snapshot_collects_all_only_strips_or_reports_partial_coverage(monkeypatch, tmp_path, scenario):
+    track_strips = [{"name": "Vocal"}, {"name": "Shared", "sends_complete": False}, {"name": "Stereo Out"}]
+    all_strips = [*track_strips, {"name": "All-only bus", "output": "Bus 9"}]
+    heads = [{"number": 1, "name": "Vocal", "state": ""}, {"number": 2, "name": "Stereo Out", "state": ""}]
+    path = tmp_path / "ProjectData"
+    if scenario == "hidden":
+        heads[1]["number"] = 3
+        all_strips.insert(1, {"name": "Hidden Keys", "instrument": {"name": "Piano"}})
+        path.touch()
+        (tmp_path / "MetaData.plist").write_bytes(b'<plist version="1.0"><dict/></plist>')
+        monkeypatch.setattr(snapshot, "read_file", lambda *_: {
+            "tracks": [
+                {"number": 1, "name": "Vocal", "object_id": 10, "depth": 0, "parent": None, "regions": []},
+                {"number": 2, "name": "Hidden Keys", "object_id": 11, "depth": 1, "parent": 1, "regions": []},
+                {"number": 3, "name": "Stereo Out", "object_id": 12, "depth": 0, "parent": None, "regions": []},
+            ],
+            "mixer_order": [(10, "Vocal"), (11, "Hidden Keys"), (13, "Shared"), (12, "Stereo Out"), (14, "All-only bus")],
+        })
+    if scenario == "ambiguous":
+        all_strips.insert(2, {"name": "Shared"})
+
+    calls = []
+
+    def read_mixer(_, pid, win, view, only=None):
+        calls.append(view)
+        if view == "Tracks":
+            return track_strips, True
+        if scenario == "unavailable":
+            raise RuntimeError("unexpectedly no All view")
+        wanted = set(range(len(all_strips)) if only is None else only([s["name"] for s in all_strips]))
+        return [s if j in wanted else {"name": s["name"], "unread": True} for j, s in enumerate(all_strips)], True
+
+    monkeypatch.setattr(snapshot.L, "main_window", lambda _: object())
+    monkeypatch.setattr(snapshot.L, "tracks_area", lambda _: object())
+    monkeypatch.setattr(snapshot, "headers", lambda _: heads)
+    monkeypatch.setattr(snapshot, "read_regions", lambda _: ({h["number"]: [] for h in heads}, []))
+    monkeypatch.setattr(snapshot, "project_data_path", lambda _: str(path) if scenario == "hidden" else None)
+    monkeypatch.setattr(snapshot, "_mixer_window", lambda _: None)
+    monkeypatch.setattr(snapshot, "_open_mixer", lambda _: (object(), False))
+    original_view = None if scenario == "unknown_original_view" else "Single"
+    monkeypatch.setattr(snapshot, "_view", lambda _, view=None: calls.append(view) if view else original_view)
+    monkeypatch.setattr(snapshot.ax, "title", lambda _: "Test Project - Tracks")
+    monkeypatch.setattr(snapshot, "read_mixer", read_mixer)
+
+    result = snapshot.take(object(), 123)
+
+    assert calls == (["Tracks"] if original_view is None else ["Tracks", "All", "Single"])
+    assert result["other_strips_complete"] is (scenario in ("no_hidden", "hidden"))
+    all_available = scenario not in ("unavailable", "unknown_original_view")
+    expected = ["Shared", "All-only bus"] if all_available else ["Shared"]
+    assert [strip["name"] for strip in result["other_strips"]] == expected
+    if all_available:
+        assert result["other_strips"][1]["output"] == "Bus 9"
+        assert result["other_strips"][1]["mixer_view"] == "All"
+    if scenario == "hidden":
+        assert result["hidden_tracks"] == [2]
+        assert result["tracks"][1]["strip"]["instrument"] == {"name": "Piano"}
+    assert any("mixer sends" in warning for warning in result["warnings"])
+    if not result["other_strips_complete"]:
+        assert any("Mixer All" in warning for warning in result["warnings"])
+
+    from logic_mcp import server
+
+    monkeypatch.setattr(server, "_snapshot", result)
+    cached = server.logic_snapshot.__wrapped__(action="other_strips")
+    assert cached["complete"] is result["other_strips_complete"]
+    assert cached["strips"] == result["other_strips"]

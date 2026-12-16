@@ -1,3 +1,5 @@
+import pytest
+
 from logic_mcp import snapshot
 
 
@@ -18,3 +20,30 @@ def test_send_slot_preserves_empty_rows(monkeypatch):
     assert snapshot.read_strip(strip)["sends"][0]["slot"] == 2
     strip["kids"].pop(2)
     assert snapshot.read_strip(strip)["sends"][0]["slot"] == 1
+
+
+@pytest.mark.parametrize(("text", "position", "complete"), [
+    (None, 373, False), ("not available", 373, False), ("−∞ dB", 373, True), (None, None, False),
+])
+def test_send_knob_presence_is_independent_of_level_readback(monkeypatch, text, position, complete):
+    ax = snapshot.ax
+    monkeypatch.setattr(ax, "children", lambda el: el.get("kids", []))
+    monkeypatch.setattr(ax, "role", lambda el: el.get("role"))
+    monkeypatch.setattr(ax, "desc", lambda el: el["desc"])
+    monkeypatch.setattr(ax, "attr", lambda el, key: el.get(key))
+    monkeypatch.setattr(ax, "value", lambda el: el.get("value"))
+    monkeypatch.setattr(snapshot.screen, "element_rect", lambda el: (0, el["y"], 10, 10) if el["y"] else None)
+    strip = {"kids": [
+        {"role": "AXButton", "desc": "send button", "y": 350},
+        {"role": "AXGroup", "desc": "B 1", "y": 371, "kids": [{"desc": "bypass", "value": False}]},
+        {"desc": "send knob", "y": position, "AXValueDescription": text},
+    ]}
+    result = snapshot.read_strip(strip)
+    if position is None:
+        assert result["sends"] == []
+        assert result["unclassified_slots"] == [{"name": "B 1", "enabled": True}]
+    else:
+        assert result["sends"] == [{"slot": 2, "bus": "Bus 1", "level_text": text,
+                                    "level_db": None, "enabled": True}]
+    assert result["inserts"] == []
+    assert result["sends_complete"] is complete

@@ -1178,7 +1178,8 @@ def logic_snapshot(
     result in memory and returns a summary. If `path` is supplied, it also creates a private JSON file
     there without replacing an existing file. The other actions answer from that last snapshot without touching Logic: 'tracks' is a compact
     table, 'track' is everything about track number `track`, 'regions' lists one track's regions, and
-    'other_strips' lists auxes, outputs and the master. Take a new one after changing anything.
+    'other_strips' lists mixer strips without an assigned track, including All-only channels when
+    their coverage can be verified. Take a new one after changing anything.
     Address tracks by NUMBER: names repeat. It edits nothing; it opens, resizes and scrolls the
     Mixer window. Regions of tracks hidden in collapsed stacks come from the last save."""
     global _snapshot
@@ -1209,7 +1210,7 @@ def logic_snapshot(
         return ok("snapshot", **({"path": out} if out else {}), tracks=len(t), regions=sum(len(x["regions"]) for x in t),
                   strips_matched=sum(1 for x in t if x["strip"]), other_strips=len(_snapshot["other_strips"]),
                   **{k: _snapshot[k] for k in ("project", "taken_at", "seconds", "project_last_saved",
-                                               "stack_parents", "hidden_tracks", "strip_name_differs",
+                                               "stack_parents", "hidden_tracks", "strip_name_differs", "other_strips_complete",
                                                "warnings")})
     if _snapshot is None:
         return fail("snapshot", "no snapshot yet in this session", fix="logic_snapshot(action='take')")
@@ -1224,7 +1225,8 @@ def logic_snapshot(
                          "regions_complete": x.get("regions_complete")})
         return ok("snapshot", taken_at=_snapshot["taken_at"], tracks=rows)
     if action == "other_strips":
-        return ok("snapshot", taken_at=_snapshot["taken_at"], strips=_snapshot["other_strips"])
+        return ok("snapshot", taken_at=_snapshot["taken_at"], strips=_snapshot["other_strips"],
+                  complete=_snapshot["other_strips_complete"], warnings=_snapshot["warnings"])
     hit = next((x for x in _snapshot["tracks"] if x["number"] == track), None)
     if hit is None:
         return fail("snapshot", f"no track number {track} in the snapshot")

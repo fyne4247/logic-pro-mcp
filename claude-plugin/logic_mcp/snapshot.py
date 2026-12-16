@@ -23,6 +23,7 @@ from __future__ import annotations
 from collections import Counter
 import os
 import json
+import math
 import re
 import struct
 import time
@@ -280,8 +281,12 @@ def _strip_area(mixer):
                  if ax.desc(e) == "Mixer"), None)
 
 
+def _numeric_text(text):
+    return str(text if text is not None else "").replace("−", "-").replace("dB", "").replace(",", ".").strip()
+
+
 def _number(text):
-    t = str(text or "").replace("−", "-").replace("dB", "").replace(",", ".").strip()
+    t = _numeric_text(text)
     if t in ("-∞", "-inf"):
         return None
     try:
@@ -308,6 +313,8 @@ def read_strip(el) -> dict:
     s: dict = {"name": None}
     groups, knobs, empty_sends = [], [], []
     empty_fx = set()
+    sends_complete = True
+    unpositioned_knob = False
     for c in ax.children(el):
         role, desc = ax.role(c), str(ax.desc(c) or "")
         hlp = str(ax.attr(c, "AXHelp") or "")
@@ -321,9 +328,17 @@ def read_strip(el) -> dict:
         elif desc in ("pan", "stereo pan"):
             s["pan"], s["pan_kind"] = _number(ax.attr(c, "AXValueDescription")), desc
         elif role == "AXButton" and desc == "send button":
-            empty_sends.append(screen.element_rect(c)[1])
+            rect = screen.element_rect(c)
+            if rect is None:
+                sends_complete = False
+            else:
+                empty_sends.append(rect[1])
         elif desc == "send knob":
-            knobs.append((screen.element_rect(c)[1], ax.attr(c, "AXValueDescription")))
+            rect = screen.element_rect(c)
+            if rect is None:
+                unpositioned_knob = True
+            else:
+                knobs.append((rect[1], ax.attr(c, "AXValueDescription")))
         elif desc == "track stack":
             s["is_stack"] = True
         elif hlp.startswith("Output slot"):
@@ -342,21 +357,31 @@ def read_strip(el) -> dict:
                 s["automation_mode"], s["automation_enabled"] = mode, "enabled" in rest
             elif "bypass" in kids:
                 groups.append((screen.element_rect(c)[1], desc, not kids["bypass"]))
-    sends, inserts = [], []
+    sends, inserts, unclassified = [], [], []
     for y, name, on in sorted(groups):
-        knob = next((v for ky, v in knobs if abs(ky - y) < 6), None)
-        if knob is not None:
+        knob_index = next((j for j, (ky, _) in enumerate(knobs) if abs(ky - y) < 6), None)
+        if knob_index is not None:
+            _, level_text = knobs.pop(knob_index)
+            level_db = _number(level_text)
+            if level_db is not None and not math.isfinite(level_db):
+                level_db = None
+            if level_db is None and _numeric_text(level_text) not in ("-∞", "-inf"):
+                sends_complete = False
             bus = re.sub(r"^B (\d+)$", r"Bus \1", name)
             # Rows increase downwards. Include holes above this destination,
             # excluding the trailing button Logic exposes for adding a send.
             slot = len(sends) + 1 + sum(row < y - 6 for row in empty_sends)
-            sends.append({"slot": slot, "bus": bus, "level_text": knob,
-                          "level_db": _number(knob), "enabled": on})
+            sends.append({"slot": slot, "bus": bus, "level_text": level_text,
+                          "level_db": level_db, "enabled": on})
+        elif unpositioned_knob:
+            unclassified.append({"name": name, "enabled": on})
         else:
             inserts.append({"y": y, "name": name, "enabled": on})
     s["sends"], s["inserts"] = sends, inserts
     s["empty_fx_rows"] = sorted(empty_fx)
-    s["sends_complete"] = len(sends) == len(knobs)
+    s["sends_complete"] = sends_complete and not knobs and not unpositioned_knob
+    if unclassified:
+        s["unclassified_slots"] = unclassified
     return s
 
 
@@ -364,13 +389,19 @@ def read_mixer(root, pid: int, win, view: str, only=None) -> tuple[list[dict], b
     """Every strip of one Mixer view in order, or just those at the positions `only(names)` returns."""
     import Quartz
     _view(win, view)
+    if view == "All" and _view(win) != view:
+        raise RuntimeError("Logic did not confirm the Mixer All view")
     area = _strip_area(win)
     if area is None:
         raise RuntimeError("the Mixer publishes no strips")
-    r = screen.element_rect(win)
     strips, got = ax.children(area), {}
     names = [ax.value(ax.find(e, role_="AXTextField", desc_="name", max_depth=1)) for e in strips]
     wanted = set(range(len(strips)) if only is None else only(names))
+    if not wanted:
+        return [{"name": name, "unread": True} for name in names], True
+    r = screen.element_rect(win)
+    if r is None:
+        raise RuntimeError("Logic did not expose the Mixer window geometry")
     input_rows, checked_reference = [], set()
     pt = Quartz.CGPoint(r[0] + r[2] / 2, r[1] + r[3] - 28)      # the name row: scrolls, edits nothing
 
@@ -403,6 +434,8 @@ def read_mixer(root, pid: int, win, view: str, only=None) -> tuple[list[dict], b
                 continue
             if read_requested:
                 got[i] = read_strip(el)
+                if got[i]["name"] is None:
+                    got[i]["name"] = names[i]
                 input_y = got[i].get("input_y")
             else:
                 checked_reference.add(i)
@@ -442,7 +475,7 @@ def read_mixer(root, pid: int, win, view: str, only=None) -> tuple[list[dict], b
     return [got.get(i, {"name": names[i], "unread": True}) for i in range(len(strips))], len(got) == len(wanted)
 
 
-def _pair(left: list[str | None], right: list[str | None]) -> dict[int, int]:
+def _pair(left: list[str | None], right: list[str | None], *, allow_renamed: bool = True) -> dict[int, int]:
     """Match track and mixer positions using unique names and the order between them."""
     left_counts, right_counts = Counter(left), Counter(right)
     right_unique = {name: j for j, name in enumerate(right) if name and right_counts[name] == 1}
@@ -454,7 +487,7 @@ def _pair(left: list[str | None], right: list[str | None]) -> dict[int, int]:
     bounds = [(-1, -1), *pairs.items(), (len(left), len(right))]
     for (a, b), (end_a, end_b) in zip(bounds, bounds[1:]):
         left_gap, right_gap = left[a + 1:end_a], right[b + 1:end_b]
-        if len(left_gap) == len(right_gap) and all(
+        if allow_renamed and len(left_gap) == len(right_gap) and all(
             x and y and (x == y or (left_counts[x] == 1 and right_counts[y] == 1
                                   and x not in right_counts and y not in left_counts))
             for x, y in zip(left_gap, right_gap)
@@ -524,24 +557,50 @@ def take(root, pid: int) -> dict:
             saved["tracks"][t["number"] - 1]["name"] is not None and
             saved["tracks"][t["number"] - 1]["name"]
             in (t["name"], (t["strip"] or {}).get("name")) for t in tracks)
-        if match:
-            hidden = [f for f in saved["tracks"] if f["number"] not in by_number]
-            where: dict[int, int] = {}
+        hidden = [f for f in saved["tracks"] if f["number"] not in by_number] if match else []
+        track_names = [strip["name"] for strip in strips]
+        where: dict[int, int] = {}
+        extra_positions: set[int] = set()
+        views_match = False
 
-            def positions(names):
+        def positions(names):
+            nonlocal views_match
+            shared = _pair(track_names, names, allow_renamed=False)
+            remaining = {name for i, name in enumerate(track_names) if i not in shared}
+            views_match = not remaining
+            if all(remaining):
+                existing_positions = set(shared.values())
+                extra_positions.update(j for j, name in enumerate(names) if j not in existing_positions
+                                       and name not in remaining and (name or not remaining))
+            if hidden:
                 p = _pair([n for _, n in saved["mixer_order"]], names)
                 at = {oid: p.get(i) for i, (oid, _) in enumerate(saved["mixer_order"])}
                 where.update({f["number"]: at[f["object_id"]] for f in hidden
-                              if at.get(f["object_id"]) is not None})
-                return set(where.values())
+                              if at.get(f["object_id"]) in extra_positions})
+            return extra_positions
 
-            every, done = read_mixer(root, pid, mixer, "All", positions) if hidden else ([], True)
-            complete = complete and done
+        all_strips, all_complete = [], False
+        if view or opened:
+            try:
+                all_strips, all_complete = read_mixer(root, pid, mixer, "All", positions)
+            except RuntimeError as e:
+                warnings.append(f"Mixer All coverage is incomplete: {e}.")
+                where.clear()
+                extra_positions.clear()
+            else:
+                if not views_match:
+                    warnings.append("Mixer All coverage is incomplete: some strips could not be matched across views.")
+                if not all_complete:
+                    warnings.append("Some Mixer All strips could not be brought on screen; they are marked unread.")
+        else:
+            warnings.append("Mixer All coverage is incomplete: the original Mixer view could not be determined.")
+        if match:
             for f in hidden:
                 j = where.get(f["number"])
                 tracks.append({"number": f["number"], "name": f["name"], "state": "", "hidden_in_stack": True,
                                "regions": f["regions"], "regions_source": "last save",
-                               "strip": every[j] if j is not None else None})
+                               "strip": {"mixer_position": j + 1, "mixer_view": "All", **all_strips[j]}
+                               if j is not None else None})
             tracks.sort(key=lambda t: t["number"])
             for t, f in zip(tracks, saved["tracks"]):
                 t["depth"], t["stack_parent"] = f["depth"], f["parent"]
@@ -560,10 +619,19 @@ def take(root, pid: int) -> dict:
         warnings.append(f"no mixer strip matched for tracks {missing}")
     renamed = [t["number"] for t in tracks if t["strip"] and t["strip"].get("name") != t["name"]]
     used = set(pair.values())
+    other_strips = [{"mixer_position": j + 1, "mixer_view": "Tracks", **s}
+                    for j, s in enumerate(strips) if j not in used]
+    hidden_positions = set(where.values())
+    other_strips.extend({"mixer_position": j + 1, "mixer_view": "All", **all_strips[j]}
+                        for j in sorted(extra_positions - hidden_positions))
+    incomplete_sends = sum(s.get("sends_complete") is False for s in other_strips)
+    incomplete_sends += sum((t["strip"] or {}).get("sends_complete") is False for t in tracks)
+    if incomplete_sends:
+        warnings.append(f"Some mixer sends have unreadable levels, positions, or destinations on {incomplete_sends} strips.")
     return {"project": str(ax.title(win)), "taken_at": time.strftime("%Y-%m-%d %H:%M:%S"),
             "seconds": round(time.time() - started, 1), "project_last_saved": saved_at,
             "stack_parents": "from the last save; track list matches the live one" if match else None,
             "hidden_tracks": [t["number"] for t in tracks if t["hidden_in_stack"]],
             "strip_name_differs": renamed, "warnings": warnings, "tracks": tracks,
             "unmapped_region_lanes": unmapped,
-            "other_strips": [{"mixer_position": j + 1, **s} for j, s in enumerate(strips) if j not in used]}
+            "other_strips": other_strips, "other_strips_complete": complete and all_complete and views_match}
