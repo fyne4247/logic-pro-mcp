@@ -264,16 +264,16 @@ def _open_mixer(root):
 
 def _view(mixer, want: str | None = None) -> str | None:
     """The Mixer's Single/Tracks/All view; switches it when `want` is given."""
-    now = None
+    active = set()
     for b in ax.find_all(mixer, lambda e: ax.role(e) == "AXRadioButton", max_depth=12, limit=20):
         name = ax.desc(b) or ax.title(b)
         if name in ("Single", "Tracks", "All"):
-            if ax.value(b):
-                now = name
-            if name == want and not ax.value(b):
+            if L._truthy(ax.value(b)) is True:
+                active.add(name)
+            elif name == want:
                 ax.press(b)
                 time.sleep(1.0)
-    return now
+    return next(iter(active)) if len(active) == 1 else None
 
 
 def _strip_area(mixer):
@@ -314,6 +314,7 @@ def read_strip(el) -> dict:
     groups, knobs, empty_sends = [], [], []
     sends, inserts, unclassified = [], [], []
     empty_fx = set()
+    unread_controls = set()
     sends_complete = True
     unpositioned_knob = False
     for c in ax.children(el):
@@ -322,7 +323,9 @@ def read_strip(el) -> dict:
         if desc == "name":
             s["name"] = ax.value(c)
         elif desc in ("mute", "solo"):
-            s[desc] = ax.value(c) == "on"
+            s[desc] = L._truthy(ax.value(c))
+            if s[desc] is None:
+                unread_controls.add(desc)
         elif desc == "volume fader":
             s["volume_text"] = ax.attr(c, "AXValueDescription")
             s["volume_db"] = _number(s["volume_text"])
@@ -355,23 +358,29 @@ def read_strip(el) -> dict:
             kids = {ax.desc(k): ax.value(k) for k in ax.children(c)}
             if "automation" in kids:
                 mode, _, rest = desc.partition(",")
-                s["automation_mode"], s["automation_enabled"] = mode, "enabled" in rest
+                s["automation_mode"] = mode
+                s["automation_enabled"] = True if "enabled" in rest else False if "disabled" in rest else None
+                if s["automation_enabled"] is None:
+                    unread_controls.add("automation")
             elif "bypass" in kids:
                 rect = screen.element_rect(c)
-                enabled = not kids["bypass"]
+                bypassed = L._truthy(kids["bypass"])
+                enabled = not bypassed if bypassed is not None else None
+                if enabled is None:
+                    unread_controls.add("bypass")
                 if rect is None:
                     unclassified.append({"name": desc, "enabled": enabled})
                     sends_complete = False
                 else:
                     groups.append((rect[1], desc, enabled))
-    for y, name, on in sorted(groups):
+    for y, name, on in sorted(groups, key=lambda group: (group[0], group[1])):
         knob_index = next((j for j, (ky, _) in enumerate(knobs) if abs(ky - y) < 6), None)
         if knob_index is not None:
             _, level_text = knobs.pop(knob_index)
             level_db = _number(level_text)
             if level_db is not None and not math.isfinite(level_db):
                 level_db = None
-            if level_db is None and _numeric_text(level_text) not in ("-∞", "-inf"):
+            if on is None or (level_db is None and _numeric_text(level_text) not in ("-∞", "-inf")):
                 sends_complete = False
             bus = re.sub(r"^B (\d+)$", r"Bus \1", name)
             # Rows increase downwards. Include holes above this destination,
@@ -388,6 +397,8 @@ def read_strip(el) -> dict:
     s["sends_complete"] = sends_complete and not knobs and not unpositioned_knob
     if unclassified:
         s["unclassified_slots"] = unclassified
+    if unread_controls:
+        s["unread_controls"] = sorted(unread_controls)
     return s
 
 
@@ -395,8 +406,8 @@ def read_mixer(root, pid: int, win, view: str, only=None) -> tuple[list[dict], b
     """Every strip of one Mixer view in order, or just those at the positions `only(names)` returns."""
     import Quartz
     _view(win, view)
-    if view == "All" and _view(win) != view:
-        raise RuntimeError("Logic did not confirm the Mixer All view")
+    if _view(win) != view:
+        raise RuntimeError(f"Logic did not confirm the Mixer {view} view")
     area = _strip_area(win)
     if area is None:
         raise RuntimeError("the Mixer publishes no strips")
@@ -630,11 +641,14 @@ def take(root, pid: int) -> dict:
     hidden_positions = set(where.values())
     other_strips.extend({"mixer_position": j + 1, "mixer_view": "All", **all_strips[j]}
                         for j in sorted(extra_positions - hidden_positions))
-    incomplete_sends = sum(s.get("sends_complete") is False for s in other_strips)
-    incomplete_sends += sum((t["strip"] or {}).get("sends_complete") is False for t in tracks)
-    if incomplete_sends:
-        warnings.append(f"Some mixer sends or slots have unreadable levels, positions, or destinations "
-                        f"on {incomplete_sends} strips.")
+    published_strips = other_strips + [t["strip"] for t in tracks if t["strip"] is not None]
+    incomplete_strips = [s for s in published_strips if s.get("sends_complete") is False or s.get("unread_controls")]
+    if incomplete_strips:
+        warnings.append(f"Some mixer sends, slots, or control states have incomplete readback on "
+                        f"{len(incomplete_strips)} strips.")
+        control_names = sorted({name for s in incomplete_strips for name in s.get("unread_controls", [])})
+        if control_names:
+            warnings.append(f"Unreadable Mixer control states: {', '.join(control_names)}.")
     return {"project": str(ax.title(win)), "taken_at": time.strftime("%Y-%m-%d %H:%M:%S"),
             "seconds": round(time.time() - started, 1), "project_last_saved": saved_at,
             "stack_parents": "from the last save; track list matches the live one" if match else None,

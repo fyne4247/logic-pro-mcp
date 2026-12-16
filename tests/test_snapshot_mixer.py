@@ -6,6 +6,43 @@ import pytest
 from logic_mcp import snapshot
 
 
+def test_take_refuses_to_pair_single_view_strips_after_a_failed_switch(monkeypatch):
+    win, mixer = object(), object()
+    calls = []
+
+    def view(_, want=None):
+        calls.append(want)
+        return "Single"
+
+    def strip_area(_):
+        calls.append("read strips")
+        return None
+
+    monkeypatch.setitem(sys.modules, "Quartz", SimpleNamespace())
+    monkeypatch.setattr(snapshot.L, "main_window", lambda _: win)
+    monkeypatch.setattr(snapshot.L, "tracks_area", lambda _: object())
+    monkeypatch.setattr(snapshot, "headers", lambda _: [{"number": 1, "name": "Vocal", "state": ""}])
+    monkeypatch.setattr(snapshot, "read_regions", lambda _: ({1: []}, []))
+    monkeypatch.setattr(snapshot, "project_data_path", lambda _: None)
+    monkeypatch.setattr(snapshot, "_mixer_window", lambda _: None)
+    monkeypatch.setattr(snapshot, "_open_mixer", lambda _: (mixer, False))
+    monkeypatch.setattr(snapshot, "_view", view)
+    monkeypatch.setattr(snapshot, "_strip_area", strip_area)
+
+    with pytest.raises(RuntimeError, match="did not confirm the Mixer Tracks view"):
+        snapshot.take(object(), 123)
+    assert calls == [None, "Tracks", None, "Single"]
+
+
+@pytest.mark.parametrize(("values", "expected"), [(('1', '0'), "Single"), (('0', '1'), "Tracks"), ((True, True), None)])
+def test_mixer_view_requires_one_confirmed_selection(monkeypatch, values, expected):
+    monkeypatch.setattr(snapshot.ax, "find_all", lambda *_, **__: ["Single", "Tracks"])
+    monkeypatch.setattr(snapshot.ax, "desc", lambda option: option)
+    monkeypatch.setattr(snapshot.ax, "value", dict(zip(["Single", "Tracks"], values)).get)
+
+    assert snapshot._view(object()) == expected
+
+
 @pytest.mark.parametrize(("reference_x", "selective"), [(150, False), (150, True), (550, True)])
 def test_mixer_read_calibrates_and_keeps_physical_insert_slots(monkeypatch, reference_x, selective):
     def plugin(name, y, bypass=False):
@@ -79,7 +116,7 @@ def test_mixer_read_calibrates_and_keeps_physical_insert_slots(monkeypatch, refe
 @pytest.mark.parametrize("scenario", ["no_hidden", "hidden", "ambiguous", "unavailable", "unknown_original_view"])
 def test_snapshot_collects_all_only_strips_or_reports_partial_coverage(monkeypatch, tmp_path, scenario):
     track_strips = [{"name": "Vocal"}, {"name": "Shared", "sends_complete": False}, {"name": "Stereo Out"}]
-    all_strips = [*track_strips, {"name": "All-only bus", "output": "Bus 9"}]
+    all_strips = [*track_strips, {"name": "All-only bus", "output": "Bus 9", "unread_controls": ["bypass"]}]
     heads = [{"number": 1, "name": "Vocal", "state": ""}, {"number": 2, "name": "Stereo Out", "state": ""}]
     path = tmp_path / "ProjectData"
     if scenario == "hidden":
@@ -131,6 +168,7 @@ def test_snapshot_collects_all_only_strips_or_reports_partial_coverage(monkeypat
     if all_available:
         assert result["other_strips"][1]["output"] == "Bus 9"
         assert result["other_strips"][1]["mixer_view"] == "All"
+        assert any("bypass" in warning for warning in result["warnings"])
     if scenario == "hidden":
         assert result["hidden_tracks"] == [2]
         assert result["tracks"][1]["strip"]["instrument"] == {"name": "Piano"}

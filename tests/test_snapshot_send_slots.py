@@ -70,3 +70,35 @@ def test_bypass_group_without_geometry_leaves_neighboring_slots_readable(monkeyp
     assert result["sends"] == [{"slot": 1, "bus": "Bus 1", "level_text": "-12.0 dB",
                                 "level_db": -12.0, "enabled": True}]
     assert result["sends_complete"] is False
+
+
+def test_unreadable_bypass_and_mixer_switches_remain_unknown(monkeypatch):
+    ax = snapshot.ax
+    monkeypatch.setattr(ax, "children", lambda el: el.get("kids", []))
+    monkeypatch.setattr(ax, "role", lambda el: el.get("role"))
+    monkeypatch.setattr(ax, "desc", lambda el: el["desc"])
+    monkeypatch.setattr(ax, "attr", lambda el, key: el.get(key))
+    monkeypatch.setattr(ax, "value", lambda el: el.get("value"))
+    monkeypatch.setattr(snapshot.screen, "element_rect", lambda el: (0, el["y"], 10, 10) if "y" in el else None)
+    strip = {"kids": [
+        {"role": "AXGroup", "desc": "EQ", "y": 140, "kids": [{"desc": "bypass", "value": "off"}]},
+        {"role": "AXGroup", "desc": "Compressor", "y": 160, "kids": [{"desc": "bypass"}]},
+        {"role": "AXGroup", "desc": "Unknown effect", "kids": [{"desc": "bypass"}]},
+        {"role": "AXGroup", "desc": "B 1", "y": 371, "kids": [{"desc": "bypass"}]},
+        {"desc": "send knob", "y": 373, "AXValueDescription": "-12.0 dB"},
+        {"desc": "mute"},
+        {"desc": "solo", "value": "off"},
+        {"role": "AXGroup", "desc": "Read", "kids": [{"desc": "automation"}]},
+    ]}
+    result = snapshot.read_strip(strip)
+    assert result["unclassified_slots"] == [{"name": "Unknown effect", "enabled": None}]
+    assert result["inserts"] == [{"y": 140, "name": "EQ", "enabled": True},
+                                 {"y": 160, "name": "Compressor", "enabled": None}]
+    assert result["sends"][0]["enabled"] is None
+    assert result["sends"][0]["level_db"] == -12.0
+    assert result["sends_complete"] is False
+    assert result["mute"] is None
+    assert result["solo"] is False
+    assert result["automation_mode"] == "Read"
+    assert result["automation_enabled"] is None
+    assert result["unread_controls"] == ["automation", "bypass", "mute"]
