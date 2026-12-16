@@ -1,3 +1,5 @@
+import json
+
 import pytest
 
 from logic_mcp import snapshot
@@ -23,6 +25,80 @@ def test_strip_pairing_uses_only_unambiguous_matches(tracks, strips, expected):
 ])
 def test_region_timing_requires_ordered_musical_endpoints(start, end, size_description, complete):
     assert snapshot._has_ordered_region_end({"start": start, "end": end, "length": size_description}) is complete
+
+
+@pytest.mark.parametrize(("canvas_readable", "partially_readable_track"), [(True, False), (False, False), (True, True)])
+def test_snapshot_distinguishes_failed_ax_lane_reads_from_empty_lanes(monkeypatch, tmp_path,
+                                                                    canvas_readable, partially_readable_track):
+    def lane(y, status, children):
+        return {"AXRole": "AXLayoutArea", "y": y, "children_read": (status, children)}
+
+    note = {"AXRole": "AXLayoutItem", "AXDescription": "Verse",
+            "AXHelp": "Verse, Audio region. starts at 3 bars ends at 7 bars"}
+    lanes = [lane(20, 0, [note]), lane(40, 0, []), lane(60, -25200, None), lane(None, -25200, None)]
+    if partially_readable_track:
+        lanes.append(lane(20, -25200, None))
+    area = {"children_read": (0, lanes) if canvas_readable else (-25200, None)}
+    win = {"AXTitle": "Test Project - Tracks"}
+    headers = [{"AXDescription": f'Track {number} "Track {number}"', "y": number * 20} for number in range(1, 4)]
+    strips = [{"name": f"Track {number}"} for number in range(1, 4)]
+    header_reads = []
+
+    def track_items(_):
+        header_reads.append(True)
+        return headers
+
+    def read_attribute(el, attr, _):
+        if attr == "AXChildren":
+            return el.get("children_read", (0, []))
+        return 0, el.get(attr)
+
+    monkeypatch.setattr(snapshot.L, "main_window", lambda _: win)
+    monkeypatch.setattr(snapshot.L, "tracks_area", lambda _: area)
+    monkeypatch.setattr(snapshot.L, "track_items", track_items)
+    monkeypatch.setattr(snapshot.ax.AS, "AXUIElementCopyAttributeValue", read_attribute)
+    monkeypatch.setattr(snapshot.screen, "element_rect",
+                        lambda el: (0, el["y"], 10, 20) if el["y"] is not None else None)
+    monkeypatch.setattr(snapshot, "project_data_path", lambda _: None)
+    monkeypatch.setattr(snapshot, "_open_mixer", lambda *_: (object(), False))
+    monkeypatch.setattr(snapshot, "_view", lambda _: None)
+    monkeypatch.setattr(snapshot, "read_mixer", lambda *_: (strips, True))
+
+    result = snapshot.take(object(), 123)
+    assert result["tracks"][2]["regions"] == []
+    assert result["tracks"][2]["regions_complete"] is False
+    assert result["tracks"][1]["regions"] == []
+    assert result["tracks"][1]["regions_complete"] is canvas_readable
+    assert result["tracks"][0]["regions_complete"] is (canvas_readable and not partially_readable_track)
+    if canvas_readable:
+        assert result["tracks"][0]["regions"][0]["name"] == "Verse"
+        unread_tracks = [1, 3] if partially_readable_track else [3]
+        assert any("read region lanes" in warning and str(unread_tracks) in warning for warning in result["warnings"])
+        assert any("without matching track headers" in warning for warning in result["warnings"])
+    else:
+        assert any("read lanes from the arrangement canvas" in warning for warning in result["warnings"])
+    assert len(header_reads) == 1
+
+    dest = tmp_path / "snapshot.json"
+    snapshot.write_json_exclusive(str(dest), result)
+    exported = json.loads(dest.read_text())
+    assert exported["tracks"][2]["regions_complete"] is False
+    notice = exported["tracks"][2]["regions_warning"]
+    assert "Could not read" in notice
+    assert exported["warnings"] == result["warnings"]
+
+    from logic_mcp import server
+
+    monkeypatch.setattr(server, "_snapshot", result)
+    cached = server.logic_snapshot.__wrapped__
+    region = cached(action="regions", track=3)
+    assert region["regions_complete"] is False
+    assert region["regions_warning"] == notice
+    tracks = cached(action="tracks")["tracks"]
+    assert tracks[2]["regions_complete"] is False
+    assert tracks[2]["regions_warning"] == notice
+    if canvas_readable:
+        assert tracks[1]["regions_warning"] is None
 
 
 def test_take_reports_partial_region_timing_and_ambiguous_strips(monkeypatch):
@@ -71,7 +147,8 @@ def test_take_reports_partial_region_timing_and_ambiguous_strips(monkeypatch):
     monkeypatch.setattr(snapshot.ax, "desc", lambda element: element.get("desc"))
     monkeypatch.setattr(snapshot.ax, "title", lambda element: element.get("title"))
     monkeypatch.setattr(snapshot.ax, "role", lambda element: element.get("role"))
-    monkeypatch.setattr(snapshot.ax, "attr", lambda element, name: element.get(name))
+    monkeypatch.setattr(snapshot.ax, "attr", lambda element, name: element.get("children", [])
+                        if name == snapshot.ax.A_CHILDREN else element.get(name))
     monkeypatch.setattr(snapshot.screen, "element_rect",
                         lambda element: (0, element["y"], 10, 20) if "y" in element else None)
     monkeypatch.setattr(snapshot, "project_data_path", lambda _: None)

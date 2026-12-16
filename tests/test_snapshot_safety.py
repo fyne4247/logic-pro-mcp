@@ -139,7 +139,7 @@ def test_saved_region_timing_requires_a_start_and_extent(monkeypatch, tmp_path, 
     monkeypatch.setattr(snapshot.L, "tracks_area", lambda _: object())
     monkeypatch.setattr(snapshot, "headers", lambda _: [{"number": 1, "name": "Parent", "state": "",
                                                          "item": {"AXDisclosing": False}}])
-    monkeypatch.setattr(snapshot, "read_regions", lambda _: ({1: []}, []))
+    monkeypatch.setattr(snapshot, "read_regions", lambda *_: ({1: []}, [], []))
     monkeypatch.setattr(snapshot, "project_data_path", lambda _: str(path))
     monkeypatch.setattr(snapshot, "_mixer_window", lambda _: None)
     monkeypatch.setattr(snapshot, "_open_mixer", lambda *_: (object(), False))

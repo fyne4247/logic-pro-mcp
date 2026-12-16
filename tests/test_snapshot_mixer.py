@@ -43,7 +43,7 @@ def test_take_refuses_to_pair_single_view_strips_after_a_failed_switch(monkeypat
     monkeypatch.setattr(snapshot.L, "main_window", lambda _: win)
     monkeypatch.setattr(snapshot.L, "tracks_area", lambda _: object())
     monkeypatch.setattr(snapshot, "headers", lambda _: [{"number": 1, "name": "Vocal", "state": ""}])
-    monkeypatch.setattr(snapshot, "read_regions", lambda _: ({1: []}, []))
+    monkeypatch.setattr(snapshot, "read_regions", lambda *_: ({1: []}, [], []))
     monkeypatch.setattr(snapshot, "project_data_path", lambda _: None)
     monkeypatch.setattr(snapshot, "_mixer_window", lambda _: None)
     monkeypatch.setattr(snapshot, "_open_mixer", lambda *_: (mixer, False))
@@ -228,7 +228,7 @@ def test_snapshot_collects_all_only_strips_or_reports_partial_coverage(monkeypat
     monkeypatch.setattr(snapshot.L, "main_window", lambda _: object())
     monkeypatch.setattr(snapshot.L, "tracks_area", lambda _: object())
     monkeypatch.setattr(snapshot, "headers", lambda _: heads)
-    monkeypatch.setattr(snapshot, "read_regions", lambda _: ({h["number"]: [] for h in heads}, []))
+    monkeypatch.setattr(snapshot, "read_regions", lambda *_: ({h["number"]: [] for h in heads}, [], []))
     monkeypatch.setattr(snapshot, "project_data_path", lambda _: str(path) if scenario == "hidden" else None)
     monkeypatch.setattr(snapshot, "_mixer_window", lambda _: None)
     monkeypatch.setattr(snapshot, "_open_mixer", lambda *_: (object(), False))
@@ -300,7 +300,7 @@ def test_saved_only_tracks_need_verified_collapsed_ancestry(monkeypatch, tmp_pat
     monkeypatch.setattr(snapshot.L, "main_window", lambda _: win)
     monkeypatch.setattr(snapshot.L, "tracks_area", lambda _: object())
     monkeypatch.setattr(snapshot, "headers", lambda _: heads)
-    monkeypatch.setattr(snapshot, "read_regions", lambda _: ({1: [], 4: []}, []))
+    monkeypatch.setattr(snapshot, "read_regions", lambda *_: ({1: [], 4: []}, [], []))
     monkeypatch.setattr(snapshot, "project_data_path", lambda _: str(data_path))
     monkeypatch.setattr(snapshot, "read_file", lambda *_: {
         "tracks": saved, "mixer_order": [(f["object_id"], f["name"]) for f in saved],

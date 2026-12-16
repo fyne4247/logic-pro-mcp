@@ -236,24 +236,36 @@ def _pos(m):
     return ".".join(str(int(g) if g else 1) for g in m.groups()) if m else None
 
 
-def read_regions(win) -> tuple[dict[int, list[dict]], list[dict]]:
-    """Regions by track number and populated lanes that could not be assigned.
+def read_regions(area, heads) -> tuple[dict[int, list[dict]], list[dict], list[int | None] | None]:
+    """Read mapped regions, populated unmapped lanes, and tracks with unreadable lanes.
 
     A lane belongs to the header at the same height because its description can name a different
-    track on Logic 13. Unavailable timing is reported as null.
+    track on Logic 13. Unavailable timing is reported as null. The unreadable-lane list is None
+    when the canvas itself could not be read, and contains None for any lane without a known track.
     """
+    # A successful empty AXChildren array is distinct from an unavailable attribute.
+    lanes = ax.attr(area, ax.A_CHILDREN)
+    if lanes is None:
+        return {}, [], None
     rows = {}
-    for item in L.track_items(win):
-        m, r = TRACK_RE.match(str(ax.desc(item) or "")), screen.element_rect(item)
-        if m and r:
-            rows[round(r[1])] = int(m.group(1))
+    for head in heads:
+        r = screen.element_rect(head["item"])
+        if r:
+            rows[round(r[1])] = head["number"]
     out: dict[int, list[dict]] = {}
     unmapped: list[dict] = []
-    for lane in L.region_items(L.tracks_area(win)):
+    unread_lanes: list[int | None] = []
+    for lane in lanes:
+        if ax.role(lane) not in ("AXLayoutArea", "AXLayoutItem"):
+            continue
         r = screen.element_rect(lane)
         number = rows.get(round(r[1])) if r else None
+        children = ax.attr(lane, ax.A_CHILDREN)
+        if children is None:
+            unread_lanes.append(number)
+            continue
         regions = out.setdefault(number, []) if number is not None else []
-        for el in ax.children(lane):
+        for el in children:
             name = str(ax.desc(el) or ax.title(el) or "")
             hlp = str(ax.attr(el, "AXHelp") or "")
             start = _START.search(hlp)
@@ -274,7 +286,7 @@ def read_regions(win) -> tuple[dict[int, list[dict]], list[dict]]:
     for regions in out.values():
         regions.sort(key=lambda r: (r["start"] is None, [int(n) for n in r["start"].split(".")]
                                     if r["start"] else []))
-    return out, unmapped
+    return out, unmapped, unread_lanes
 
 
 def _project_title(win):
@@ -680,15 +692,23 @@ def _beneath_collapsed_stack(track: dict, saved_tracks: dict[int, dict], collaps
 def take(root, pid: int) -> dict:
     started = time.time()
     win = L.main_window(root)
-    if win is None or not L.tracks_area(win):
+    area = L.tracks_area(win) if win is not None else None
+    if area is None:
         raise RuntimeError("no arrangement window is open")
     warnings: list[str] = []
     heads = headers(win)
     if not heads:
         raise RuntimeError("Logic did not expose any track headers")
-    live, unmapped = read_regions(win)
-    if not any(live.values()) and not unmapped:
+    live, unmapped, unread_lanes = read_regions(area, heads)
+    unread_tracks = {number for number in unread_lanes or [] if number is not None}
+    if unread_lanes is None:
+        warnings.append("Could not read lanes from the arrangement canvas. Live region coverage is incomplete.")
+    elif not unread_lanes and not any(live.values()) and not unmapped:
         warnings.append("No live regions found. The arrangement may be empty or inaccessible.")
+    if unread_tracks:
+        warnings.append(f"Could not read region lanes on tracks {sorted(unread_tracks)}.")
+    if unread_lanes and None in unread_lanes:
+        warnings.append("Could not read additional region lanes without matching track headers.")
     if unmapped:
         warnings.append(f"Could not match {len(unmapped)} populated region lanes to tracks. "
                         "Region counts may be incomplete.")
@@ -725,9 +745,15 @@ def take(root, pid: int) -> dict:
         pair = _pair([h["name"] for h in heads], [s["name"] for s in strips])
         tracks = [{"number": h["number"], "name": h["name"], "state": h["state"], "hidden_in_stack": False,
                    "regions": live.get(h["number"], []),
-                   "regions_complete": h["number"] in live and h["number"] not in unknown_timing,
+                   "regions_complete": h["number"] in live and h["number"] not in unread_tracks
+                   and h["number"] not in unknown_timing,
                    "strip": {"mixer_position": pair[i] + 1, **strips[pair[i]]} if i in pair else None}
                   for i, h in enumerate(heads)]
+        for track in tracks:
+            if unread_lanes is None:
+                track["regions_warning"] = "Could not read lanes from the arrangement canvas."
+            elif track["number"] in unread_tracks:
+                track["regions_warning"] = "Could not read all region lanes on this track."
         live_numbers = {t["number"] for t in tracks}
         match = all(
             t["number"] in saved_tracks and saved_tracks[t["number"]]["name"] is not None and
