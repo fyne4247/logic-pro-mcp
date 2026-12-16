@@ -10,6 +10,131 @@ def _chunk(tag: bytes, head: bytes, body: bytes) -> bytes:
     return tag[::-1] + head + struct.pack("<Q", len(body)) + body
 
 
+def _snapshot_records(tag, key, body, family=0):
+    head = bytearray(24)
+    head[2] = family
+    struct.pack_into("<I", head, 6, key)
+    return _chunk(tag, bytes(head), bytes(body))
+
+
+def _snapshot_project(tmp_path, region_ticks, signatures=((38400, 4, 0),), *, audio=False):
+    data = bytearray(24)
+    for i, name in enumerate((b"Parent", b"Hidden"), 1):
+        channel = bytearray(160 + len(name))
+        struct.pack_into("<H", channel, 0, 0x0520)
+        struct.pack_into("<H", channel, 82, i)
+        struct.pack_into("<H", channel, 158, len(name))
+        channel[160:] = name
+        data += _snapshot_records(b"Envi", i, channel)
+        track = bytearray(16)
+        struct.pack_into("<I", track, 8, i)
+        track[14] = i - 1
+        data += _snapshot_records(b"Trak", 4, track)
+
+    signature_rows = bytearray()
+    for tick, numerator, bar_index in signatures:
+        event = bytearray(32)
+        event[0], event[11], event[12] = 0x30, 2, numerator
+        event[23] = 0x80
+        struct.pack_into("<I", event, 4, tick)
+        struct.pack_into("<I", event, 24, bar_index)
+        signature_rows += event
+    data += _snapshot_records(b"EvSq", 0, signature_rows, family=1)
+
+    if audio:
+        sample = bytearray(82)
+        struct.pack_into("<I", sample, 22, 48000)
+        struct.pack_into("<H", sample, 74, 6)
+        sample[76:82] = b"Pickup"
+        data += _snapshot_records(b"AuRg", 80, sample)
+    else:
+        midi = bytearray(88)
+        struct.pack_into("<H", midi, 16, 6)
+        midi[18:24] = b"Pickup"
+        struct.pack_into("<I", midi, 84, 3840)
+        data += _snapshot_records(b"MSeq", 80, midi, family=0x17)
+
+    region_rows = bytearray()
+    for tick in region_ticks:
+        event = bytearray(48)
+        event[0], event[12], event[23], event[39] = 0x24 if audio else 0x20, 1, 0x80, 0x80
+        struct.pack_into("<I", event, 4, tick)
+        struct.pack_into("<H", event, 20, 2)
+        struct.pack_into("<I", event, 44 if audio else 32, 80)
+        region_rows += event
+    data += _snapshot_records(b"EvSq", 4, region_rows, family=0x17)
+    path = tmp_path / "ProjectData"
+    path.write_bytes(data)
+    return path
+
+
+def test_saved_region_positions_keep_pickups_and_meter_change_boundaries(tmp_path):
+    path = _snapshot_project(tmp_path, [30719, 30720, 34559, 34560, 42239, 42240, 45120],
+                             signatures=((38400, 4, 0), (46080, 3, 2)))
+    regions = read_file(str(path))["tracks"][1]["regions"]
+    assert [region["start_tick"] for region in regions] == [30719, 30720, 34559, 34560, 42239, 42240, 45120]
+    assert [region["start"] for region in regions] == [
+        None, None, None, "1.1.1.1", "2.4.4.240", "3.1.1.1", "4.1.1.1"]
+    assert [region["end"] for region in regions[:2]] == [None, "1.1.1.1"]
+    assert regions[1]["start_bar"] is None
+    assert regions[1]["end_tick"] == 34560
+    assert regions[1]["name"] == "Pickup"
+    assert regions[1]["muted"] is True
+
+
+def test_saved_regions_survive_when_no_meter_can_be_read(tmp_path):
+    path = _snapshot_project(tmp_path, [34560], signatures=((38400, 0, 0),))
+    regions = read_file(str(path))["tracks"][1]["regions"]
+    assert [(region["name"], region["start"], region["end"]) for region in regions] == [("Pickup", None, None)]
+
+
+def test_saved_audio_pickup_keeps_its_length_and_does_not_infer_the_meter(tmp_path):
+    path = _snapshot_project(tmp_path, [30720, 34560, 42240],
+                             signatures=((38400, 0, 0), (46080, 3, 2)), audio=True)
+    regions = read_file(str(path), sample_rate=48000)["tracks"][1]["regions"]
+    assert [region["start"] for region in regions] == [None, None, "3.1.1.1"]
+    assert [region["start_tick"] for region in regions] == [30720, 34560, 42240]
+    assert [(region["type"], region["length_seconds"]) for region in regions] == [("audio region", 1.0)] * 3
+
+
+def test_saved_regions_do_not_infer_a_meter_across_an_unreadable_change(tmp_path):
+    path = _snapshot_project(tmp_path, [42239, 42240, 45119, 45120],
+                             signatures=((38400, 4, 0), (46080, 0, 2), (48960, 3, 3)))
+    regions = read_file(str(path))["tracks"][1]["regions"]
+    assert [region["start"] for region in regions] == ["2.4.4.240", None, None, "4.1.1.1"]
+
+
+def test_snapshot_warns_about_unknown_saved_timing_on_hidden_tracks(monkeypatch, tmp_path):
+    from logic_mcp import snapshot
+
+    path = _snapshot_project(tmp_path, [30720])
+    (tmp_path / "MetaData.plist").write_bytes(b'<plist version="1.0"><dict/></plist>')
+    monkeypatch.setattr(snapshot.L, "main_window", lambda _: object())
+    monkeypatch.setattr(snapshot.L, "tracks_area", lambda _: object())
+    monkeypatch.setattr(snapshot, "headers", lambda _: [{"number": 1, "name": "Parent", "state": ""}])
+    monkeypatch.setattr(snapshot, "read_regions", lambda _: ({1: []}, []))
+    monkeypatch.setattr(snapshot, "project_data_path", lambda _: str(path))
+    monkeypatch.setattr(snapshot, "_mixer_window", lambda _: None)
+    monkeypatch.setattr(snapshot, "_open_mixer", lambda _: (object(), False))
+    monkeypatch.setattr(snapshot, "_view", lambda *args: "Tracks")
+    monkeypatch.setattr(snapshot.ax, "title", lambda _: "Test Project - Tracks")
+
+    def read_mixer(root, pid, win, view, only=None):
+        if view == "Tracks":
+            return [{"name": "Parent"}], True
+        assert only(["Parent", "Hidden"]) == {1}
+        return [{"name": "Parent", "unread": True}, {"name": "Hidden"}], True
+
+    monkeypatch.setattr(snapshot, "read_mixer", read_mixer)
+    result = snapshot.take(object(), 123)
+    track = result["tracks"][1]
+    assert track["hidden_in_stack"] is True
+    assert track["regions_source"] == "last save"
+    assert track["regions"][0]["start_tick"] == 30720
+    assert track["regions_complete"] is False
+    assert any("saved region timing" in warning and "[2]" in warning for warning in result["warnings"])
+
+
 def test_snapshot_file_is_private_and_does_not_replace_existing_file(tmp_path):
     output = tmp_path / "snapshot.json"
 

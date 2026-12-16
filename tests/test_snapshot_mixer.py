@@ -43,8 +43,10 @@ def test_mixer_view_requires_one_confirmed_selection(monkeypatch, values, expect
     assert snapshot._view(object()) == expected
 
 
-@pytest.mark.parametrize(("reference_x", "selective"), [(150, False), (150, True), (550, True)])
-def test_mixer_read_calibrates_and_keeps_physical_insert_slots(monkeypatch, reference_x, selective):
+@pytest.mark.parametrize(("reference_x", "selective", "reference_row"), [
+    (150, False, 120), (150, True, 120), (550, True, 120), (150, False, None), (550, True, None),
+])
+def test_mixer_read_calibrates_and_keeps_physical_insert_slots(monkeypatch, reference_x, selective, reference_row):
     def plugin(name, y, bypass=False):
         return {"role": "AXGroup", "desc": name, "y": y,
                 "kids": [{"desc": "bypass", "value": bypass}]}
@@ -58,8 +60,10 @@ def test_mixer_read_calibrates_and_keeps_physical_insert_slots(monkeypatch, refe
     selected = strip("Software Instrument", 100, [
         plugin("Compressor", 160, bypass=True), empty_fx(140), plugin("Instrument", 120),
         empty_fx(180), plugin("MIDI Arp", 100), plugin("Delay", 200), empty_fx(220), empty_fx(140),
+        plugin("B 1", 300), {"desc": "send knob", "y": 302, "AXValueDescription": "-12 dB"},
     ])
-    reference = strip("Reference", reference_x, [{"desc": "input", "y": 120}])
+    reference_controls = [{"desc": "input", "y": reference_row}] if reference_row or selective else []
+    reference = strip("Reference", reference_x, reference_controls)
     area = {"kids": [selected, reference]}
     win = {"rect": (0, 0, 500, 400)}
     viewport = 0
@@ -68,7 +72,7 @@ def test_mixer_read_calibrates_and_keeps_physical_insert_slots(monkeypatch, refe
         if el is selected or el is reference:
             x, y, width, height = el["rect"]
             return x - viewport, y, width, height
-        return el.get("rect") or (0, el["y"], 10, 10)
+        return el.get("rect") or ((0, el["y"], 10, 10) if el.get("y") is not None else None)
 
     def scroll(_, delta):
         nonlocal viewport
@@ -103,20 +107,34 @@ def test_mixer_read_calibrates_and_keeps_physical_insert_slots(monkeypatch, refe
 
     wanted, complete = snapshot.read_mixer(None, 123, win, "All", only=only if selective else None)
     assert complete
+    assert wanted[1]["name"] == "Reference"
+    assert wanted[1].get("unread", False) is selective
+    assert wanted[0]["sends"] == [{"slot": 1, "bus": "Bus 1", "level_text": "-12 dB",
+                                   "level_db": -12.0, "enabled": True}]
+    if reference_row is None:
+        assert wanted[0]["instrument"] is None
+        assert wanted[0]["midi_fx"] == []
+        assert wanted[0]["inserts"] == []
+        assert wanted[0]["slot_classification_complete"] is False
+        assert [slot["name"] for slot in wanted[0]["unclassified_slots"]] == [
+            "MIDI Arp", "Instrument", "Compressor", "Delay"]
+        assert "slot_classification_complete" not in wanted[1]
+        return
     assert wanted[0]["instrument"] == {"name": "Instrument", "enabled": True}
     assert wanted[0]["midi_fx"] == [{"name": "MIDI Arp", "enabled": True}]
     assert wanted[0]["inserts"] == [
         {"slot": 2, "name": "Compressor", "enabled": False},
         {"slot": 4, "name": "Delay", "enabled": True},
     ]
-    assert wanted[1]["name"] == "Reference"
-    assert wanted[1].get("unread", False) is selective
+    assert "slot_classification_complete" not in wanted[0]
 
 
 @pytest.mark.parametrize("scenario", ["no_hidden", "hidden", "ambiguous", "unavailable", "unknown_original_view"])
 def test_snapshot_collects_all_only_strips_or_reports_partial_coverage(monkeypatch, tmp_path, scenario):
-    track_strips = [{"name": "Vocal"}, {"name": "Shared", "sends_complete": False}, {"name": "Stereo Out"}]
-    all_strips = [*track_strips, {"name": "All-only bus", "output": "Bus 9", "unread_controls": ["bypass"]}]
+    track_strips = [{"name": "Vocal", "slot_classification_complete": False},
+                    {"name": "Shared", "sends_complete": False}, {"name": "Stereo Out"}]
+    all_strips = [*track_strips, {"name": "All-only bus", "output": "Bus 9", "unread_controls": ["bypass"],
+                                 "slot_classification_complete": False}]
     heads = [{"number": 1, "name": "Vocal", "state": ""}, {"number": 2, "name": "Stereo Out", "state": ""}]
     path = tmp_path / "ProjectData"
     if scenario == "hidden":
@@ -169,6 +187,8 @@ def test_snapshot_collects_all_only_strips_or_reports_partial_coverage(monkeypat
         assert result["other_strips"][1]["output"] == "Bus 9"
         assert result["other_strips"][1]["mixer_view"] == "All"
         assert any("bypass" in warning for warning in result["warnings"])
+    assert any("Mixer Tracks" in warning and "input row" in warning for warning in result["warnings"])
+    assert any("Mixer All" in warning and "input row" in warning for warning in result["warnings"]) is all_available
     if scenario == "hidden":
         assert result["hidden_tracks"] == [2]
         assert result["tracks"][1]["strip"]["instrument"] == {"name": "Piano"}

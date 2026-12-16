@@ -31,6 +31,8 @@ import time
 from .channels import ax, ax_logic as L, screen
 
 TRACK_RE = re.compile(r"^Track (\d+) [“\"](.*)[”\"](.*)$", re.S)
+SIGNATURE_BAR_ONE_TICK = 38400
+REGION_SIGNATURE_OFFSET = 3840
 
 
 def _chunks(data: bytes):
@@ -64,7 +66,8 @@ def read_file(project_data: str, sample_rate: float | None = None) -> dict:
 
     with open(project_data, "rb") as f:
         data = f.read()
-    env, order, rows, seqs, defs, audio, sig = {}, [], [], {}, {}, {}, []
+    env, order, rows, seqs, defs, audio = {}, [], [], {}, {}, {}
+    signatures: list[tuple[int, tuple[int, int, int] | None]] = []
     for tag, head, body in _chunks(data):
         key = u32(head, 6)
         if tag == b"Envi" and len(body) > 162:
@@ -81,36 +84,44 @@ def read_file(project_data: str, sample_rate: float | None = None) -> dict:
             audio[(key, struct.unpack("<H", head[10:12])[0])] = body
         elif tag == b"EvSq" and head[2] == 1 and key == 0:
             for e in events(body):
-                if e[0][0] == 0x30 and len(e) >= 2 and e[0][12] > 0 and e[0][11] <= 11:
-                    first = not sig
-                    sig.append((38400 if first else u32(e[0], 4), e[0][12], 1 << e[0][11],
-                                0 if first else u32(e[1], 8)))
+                if e[0][0] != 0x30:
+                    continue
+                first = not signatures
+                at = SIGNATURE_BAR_ONE_TICK if first else u32(e[0], 4)
+                meter = None
+                if len(e) >= 2 and e[0][12] > 0 and e[0][11] <= 11:
+                    meter = (e[0][12], 1 << e[0][11], 0 if first else u32(e[1], 8))
+                # A malformed change ends the range where the previous meter is known.
+                signatures.append((at, meter))
+    signatures.sort(key=lambda entry: entry[0])
 
-    def position(p):
-        p += 3840                                  # regions count from one 4/4 bar earlier than signatures
-        at, num, den, bar0 = [x for x in sig if x[0] <= p][-1]
+    def position(tick):
+        p = tick + REGION_SIGNATURE_OFFSET  # Region ticks are offset by one 4/4 bar from signature ticks.
+        # The saved meter mapping starts at bar 1. Keep earlier raw ticks without assuming a pickup meter.
+        anchor = next((entry for entry in reversed(signatures) if SIGNATURE_BAR_ONE_TICK <= entry[0] <= p), None)
+        if anchor is None or anchor[1] is None:
+            return None, None
+        at, (num, den, bar0) = anchor
         beat = 3840 // den
         n, r = divmod(p - at, num * beat)
         b, r = divmod(r, beat)
         d, t = divmod(r, 240)
-        return f"{bar0 + n + 1}.{b + 1}.{d + 1}.{t + 1}"
+        bar = bar0 + n + 1
+        return f"{bar}.{b + 1}.{d + 1}.{t + 1}", bar
 
     regions: dict[int, list[dict]] = {}
     for e in events(seqs.get(4, b"")):
-        if e[0][0] not in (0x20, 0x24) or len(e) < 3 or not sig:
+        if e[0][0] not in (0x20, 0x24) or len(e) < 3:
             continue
         pos = u32(e[0], 4)
-        try:
-            x = {"start": position(pos)}
-        except IndexError:
-            continue
-        x["start_bar"], x["muted"] = int(x["start"].split(".")[0]), bool(e[0][12] & 1)
+        x = {"start_tick": pos, "muted": bool(e[0][12] & 1)}
+        x["start"], x["start_bar"] = position(pos)
         if e[0][0] == 0x20:
             ref = u32(e[2], 0)
             if ref in defs:
                 x["name"], after = text(defs[ref], 16)
-                x["end"] = position(pos + u32(defs[ref], after + 60))
-                x["end_bar"] = int(x["end"].split(".")[0])
+                x["end_tick"] = pos + u32(defs[ref], after + 60)
+                x["end"], x["end_bar"] = position(x["end_tick"])
             inner = events(seqs.get(ref, b""))
             x["type"] = "take folder" if any(i[0][0] in (0x20, 0x24) for i in inner) else "midi region"
         else:
@@ -480,9 +491,12 @@ def read_mixer(root, pid: int, win, view: str, only=None) -> tuple[list[dict], b
         fx, midi, inst = [], [], None
         for p in s.pop("inserts"):
             y = p.pop("y")
-            if row is not None and abs(y - row) < 6:
+            if row is None:
+                s.setdefault("unclassified_slots", []).append(p)
+                s["slot_classification_complete"] = False
+            elif abs(y - row) < 6:
                 inst = p
-            elif row is not None and y < row:
+            elif y < row:
                 midi.append(p)
             else:
                 # Each empty audio effect row above this plug-in occupies a physical slot.
@@ -612,12 +626,22 @@ def take(root, pid: int) -> dict:
         else:
             warnings.append("Mixer All coverage is incomplete: the original Mixer view could not be determined.")
         if match:
+            unknown_saved_timing = []
             for f in hidden:
                 j = where.get(f["number"])
+                saved_regions = f["regions"]
+                timing_complete = all(region.get("start") is not None
+                                      and ("end" not in region or region["end"] is not None)
+                                      for region in saved_regions)
+                if not timing_complete:
+                    unknown_saved_timing.append(f["number"])
                 tracks.append({"number": f["number"], "name": f["name"], "state": "", "hidden_in_stack": True,
-                               "regions": f["regions"], "regions_source": "last save",
+                               "regions": saved_regions, "regions_source": "last save",
+                               "regions_complete": timing_complete,
                                "strip": {"mixer_position": j + 1, "mixer_view": "All", **all_strips[j]}
                                if j is not None else None})
+            if unknown_saved_timing:
+                warnings.append(f"Could not read saved region timing for some regions on tracks {unknown_saved_timing}.")
             tracks.sort(key=lambda t: t["number"])
             for t, f in zip(tracks, saved["tracks"]):
                 t["depth"], t["stack_parent"] = f["depth"], f["parent"]
@@ -642,6 +666,10 @@ def take(root, pid: int) -> dict:
     other_strips.extend({"mixer_position": j + 1, "mixer_view": "All", **all_strips[j]}
                         for j in sorted(extra_positions - hidden_positions))
     published_strips = other_strips + [t["strip"] for t in tracks if t["strip"] is not None]
+    uncalibrated_views = {s.get("mixer_view", "Tracks") for s in published_strips
+                          if s.get("slot_classification_complete") is False}
+    for view_name in sorted(uncalibrated_views):
+        warnings.append(f"Mixer {view_name} slot classification is incomplete because the input row could not be read.")
     incomplete_strips = [s for s in published_strips if s.get("sends_complete") is False or s.get("unread_controls")]
     if incomplete_strips:
         warnings.append(f"Some mixer sends, slots, or control states have incomplete readback on "
