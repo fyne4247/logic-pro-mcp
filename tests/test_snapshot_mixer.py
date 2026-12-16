@@ -25,7 +25,7 @@ def test_take_refuses_to_pair_single_view_strips_after_a_failed_switch(monkeypat
     monkeypatch.setattr(snapshot, "read_regions", lambda _: ({1: []}, []))
     monkeypatch.setattr(snapshot, "project_data_path", lambda _: None)
     monkeypatch.setattr(snapshot, "_mixer_window", lambda _: None)
-    monkeypatch.setattr(snapshot, "_open_mixer", lambda _: (mixer, False))
+    monkeypatch.setattr(snapshot, "_open_mixer", lambda *_: (mixer, False))
     monkeypatch.setattr(snapshot, "_view", view)
     monkeypatch.setattr(snapshot, "_strip_area", strip_area)
 
@@ -129,12 +129,51 @@ def test_mixer_read_calibrates_and_keeps_physical_insert_slots(monkeypatch, refe
     assert "slot_classification_complete" not in wanted[0]
 
 
+@pytest.mark.parametrize(("empty_y", "slot"), [(140, 2), (180, 1), (None, None)])
+def test_insert_indices_require_readable_empty_effect_rows(monkeypatch, empty_y, slot):
+    fx = {"desc": "Compressor", "y": 160, "role": "AXGroup", "kids": [{"desc": "bypass", "value": False}]}
+    empty = {"desc": "Audio FX", "role": "AXButton", "AXHelp": "Audio Effect slot", "y": empty_y}
+    strip = {"kids": [{"desc": "name", "value": "Vocal"}, {"desc": "input", "y": 120}, empty, fx]}
+    area = {"kids": [strip]}
+    win = object()
+    monkeypatch.setattr(snapshot, "_view", lambda *args: "Tracks")
+    monkeypatch.setattr(snapshot, "_strip_area", lambda _: area)
+    monkeypatch.setattr(snapshot.L, "raise_app", lambda *_, **__: True)
+    monkeypatch.setattr(snapshot.L, "owns_point", lambda *_: True)
+    monkeypatch.setattr(snapshot.time, "sleep", lambda _: None)
+    monkeypatch.setattr(snapshot.ax, "children", lambda el: el.get("kids", []))
+    monkeypatch.setattr(snapshot.ax, "role", lambda el: el.get("role"))
+    monkeypatch.setattr(snapshot.ax, "desc", lambda el: el.get("desc"))
+    monkeypatch.setattr(snapshot.ax, "attr", lambda el, key: el.get(key))
+    monkeypatch.setattr(snapshot.ax, "value", lambda el: el.get("value"))
+    monkeypatch.setattr(snapshot.ax, "find", lambda el, **_: el["kids"][0])
+
+    def geometry(el):
+        if el is win:
+            return (0, 0, 500, 400)
+        if el is strip:
+            return (100, 0, 45, 400)
+        return (0, el["y"], 10, 10) if el.get("y") is not None else None
+
+    monkeypatch.setattr(snapshot.screen, "element_rect", geometry)
+    monkeypatch.setitem(sys.modules, "Quartz", SimpleNamespace(
+        CGPoint=lambda x, y: SimpleNamespace(x=x, y=y), CGEventCreate=lambda *_: None,
+        CGEventGetLocation=lambda *_: None, CGWarpMouseCursorPosition=lambda *_: None,
+        CGEventCreateScrollWheelEvent=lambda *_: None, CGEventSetLocation=lambda *_: None,
+        CGEventPost=lambda *_: None, kCGHIDEventTap=0, kCGScrollEventUnitPixel=0,
+    ))
+    strips, complete = snapshot.read_mixer(None, 123, win, "Tracks")
+    assert complete
+    assert strips[0]["inserts"] == [{"slot": slot, "name": "Compressor", "enabled": True}]
+    assert strips[0].get("insert_slots_complete", True) is (empty_y is not None)
+
+
 @pytest.mark.parametrize("scenario", ["no_hidden", "hidden", "ambiguous", "unavailable", "unknown_original_view"])
 def test_snapshot_collects_all_only_strips_or_reports_partial_coverage(monkeypatch, tmp_path, scenario):
     track_strips = [{"name": "Vocal", "slot_classification_complete": False},
                     {"name": "Shared", "sends_complete": False}, {"name": "Stereo Out"}]
     all_strips = [*track_strips, {"name": "All-only bus", "output": "Bus 9", "unread_controls": ["bypass"],
-                                 "slot_classification_complete": False}]
+                                 "slot_classification_complete": False, "insert_slots_complete": False}]
     heads = [{"number": 1, "name": "Vocal", "state": ""}, {"number": 2, "name": "Stereo Out", "state": ""}]
     path = tmp_path / "ProjectData"
     if scenario == "hidden":
@@ -170,7 +209,7 @@ def test_snapshot_collects_all_only_strips_or_reports_partial_coverage(monkeypat
     monkeypatch.setattr(snapshot, "read_regions", lambda _: ({h["number"]: [] for h in heads}, []))
     monkeypatch.setattr(snapshot, "project_data_path", lambda _: str(path) if scenario == "hidden" else None)
     monkeypatch.setattr(snapshot, "_mixer_window", lambda _: None)
-    monkeypatch.setattr(snapshot, "_open_mixer", lambda _: (object(), False))
+    monkeypatch.setattr(snapshot, "_open_mixer", lambda *_: (object(), False))
     original_view = None if scenario == "unknown_original_view" else "Single"
     monkeypatch.setattr(snapshot, "_view", lambda _, view=None: calls.append(view) if view else original_view)
     monkeypatch.setattr(snapshot.ax, "title", lambda _: "Test Project - Tracks")
@@ -189,6 +228,7 @@ def test_snapshot_collects_all_only_strips_or_reports_partial_coverage(monkeypat
         assert any("bypass" in warning for warning in result["warnings"])
     assert any("Mixer Tracks" in warning and "input row" in warning for warning in result["warnings"])
     assert any("Mixer All" in warning and "input row" in warning for warning in result["warnings"]) is all_available
+    assert any("insert indices are unknown" in warning for warning in result["warnings"]) is all_available
     if scenario == "hidden":
         assert result["hidden_tracks"] == [2]
         assert result["tracks"][1]["strip"]["instrument"] == {"name": "Piano"}

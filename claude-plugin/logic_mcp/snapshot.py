@@ -21,6 +21,7 @@ ProjectData layout notes (format observations):
 from __future__ import annotations
 
 from collections import Counter
+from urllib.parse import unquote, urlsplit
 import os
 import json
 import math
@@ -160,14 +161,26 @@ def write_json_exclusive(path: str, value: dict) -> str:
     return path
 
 
+def _document_path(win) -> str | None:
+    doc = str(ax.attr(win, "AXDocument") or "")
+    if os.path.isabs(doc):
+        return os.path.normpath(doc)
+    try:
+        url = urlsplit(doc)
+    except ValueError:
+        return None
+    if url.scheme != "file" or url.netloc.lower() not in ("", "localhost"):
+        return None
+    path = unquote(url.path)
+    return os.path.normpath(path) if os.path.isabs(path) else None
+
+
 def project_data_path(win) -> str | None:
     """ProjectData of the alternative named in the window title."""
     import plistlib
-    from urllib.parse import unquote, urlparse
-    doc = ax.attr(win, "AXDocument")
-    if not doc:
+    root = _document_path(win)
+    if not root:
         return None
-    root = unquote(urlparse(str(doc)).path).rstrip("/")
     alts = os.path.join(root, "Alternatives")
     if not os.path.isdir(alts):
         return None
@@ -246,24 +259,68 @@ def read_regions(win) -> tuple[dict[int, list[dict]], list[dict]]:
     return out, unmapped
 
 
-def _mixer_window(root):
-    return next((w for w in ax.windows(root) if " - Mixer" in str(ax.title(w) or "")), None)
+def _project_title(win):
+    return str(ax.title(win) or "").removesuffix(" - Tracks")
 
 
-def _open_mixer(root):
-    import ApplicationServices as AS
-    import Quartz
-    win = _mixer_window(root)
+def _ambiguous_project_title(windows, arrangement, doc):
+    project = _project_title(arrangement)
+    same_title = [w for w in windows if _project_title(w) == project]
+    return len(same_title) > 1 and (doc is None or any(_document_path(w) != doc for w in same_title))
+
+
+def _mixer_window(windows, arrangement, doc):
+    mixers = [w for w in windows if str(ax.title(w) or "").endswith(" - Mixer")]
+    if not mixers:
+        return None
+    if doc is not None:
+        match = next((w for w in mixers if _document_path(w) == doc), None)
+        if match is not None:
+            return match
+    title = _project_title(arrangement) + " - Mixer"
+    candidates = [w for w in mixers if ax.title(w) == title]
+    if len(candidates) != 1 or _ambiguous_project_title(windows, arrangement, doc):
+        raise RuntimeError("Could not identify this project's Mixer. Close other project windows and try again")
+    mixer = candidates[0]
+    mixer_doc = _document_path(mixer)
+    if doc is not None and mixer_doc is not None and mixer_doc != doc:
+        raise RuntimeError("The Mixer belongs to a different project document")
+    if mixer_doc is not None and doc is None:
+        for w in windows:
+            if (str(ax.title(w) or "").endswith(" - Tracks") and _project_title(w) != _project_title(arrangement)
+                    and _document_path(w) == mixer_doc):
+                raise RuntimeError("The Mixer belongs to a different project document")
+    return mixer
+
+
+def _open_mixer(root, arrangement):
+    doc = _document_path(arrangement)
+    windows = ax.windows(root)
+    win = _mixer_window(windows, arrangement, doc)
     opened = win is None
     if opened:
+        if _ambiguous_project_title(windows, arrangement, doc):
+            raise RuntimeError("Could not safely open the Mixer with multiple projects of the same name open")
+        main = ax.attr(root, "AXMainWindow")
+        main_doc = _document_path(main) if main is not None else None
+        if doc is not None and main_doc is not None and main_doc != doc:
+            raise RuntimeError("Could not safely open the Mixer while another project is active")
+        other_projects = [w for w in windows if w != arrangement and (str(ax.title(w) or "").endswith(" - Tracks")
+                          or _document_path(w) is not None) and (doc is None or _document_path(w) != doc)]
+        active_matches = main is not None and ((doc is not None and main_doc == doc)
+                                               or _project_title(main) == _project_title(arrangement))
+        if other_projects and not active_matches:
+            raise RuntimeError("Could not safely open the Mixer without confirming the active project")
         ax.press_menu(root, "Window", "Open Mixer")
         for _ in range(30):
             time.sleep(0.2)
-            win = _mixer_window(root)
+            win = _mixer_window(ax.windows(root), arrangement, doc)
             if win is not None:
                 break
     if win is None:
         raise RuntimeError("the Mixer window did not open")
+    import ApplicationServices as AS
+    import Quartz
     b = Quartz.CGDisplayBounds(Quartz.CGMainDisplayID())
     for name, kind, val in (("AXPosition", AS.kAXValueCGPointType, Quartz.CGPoint(46, 31)),
                             ("AXSize", AS.kAXValueCGSizeType,
@@ -327,6 +384,7 @@ def read_strip(el) -> dict:
     empty_fx = set()
     unread_controls = set()
     sends_complete = True
+    send_slots_complete = insert_slots_complete = True
     unpositioned_knob = False
     for c in ax.children(el):
         role, desc = ax.role(c), str(ax.desc(c) or "")
@@ -346,12 +404,14 @@ def read_strip(el) -> dict:
             rect = screen.element_rect(c)
             if rect is None:
                 sends_complete = False
+                send_slots_complete = False
             else:
                 empty_sends.append(rect[1])
         elif desc == "send knob":
             rect = screen.element_rect(c)
             if rect is None:
                 unpositioned_knob = True
+                send_slots_complete = False
             else:
                 knobs.append((rect[1], ax.attr(c, "AXValueDescription")))
         elif desc == "track stack":
@@ -362,6 +422,8 @@ def read_strip(el) -> dict:
             rect = screen.element_rect(c)
             if rect is not None:
                 empty_fx.add(rect[1])
+            else:
+                insert_slots_complete = False
         elif _is_input_slot(desc, hlp):
             rect = screen.element_rect(c)
             s["input_y"], s["input"] = rect[1] if rect is not None else None, None if desc == "input" else desc
@@ -382,6 +444,7 @@ def read_strip(el) -> dict:
                 if rect is None:
                     unclassified.append({"name": desc, "enabled": enabled})
                     sends_complete = False
+                    send_slots_complete = insert_slots_complete = False
                 else:
                     groups.append((rect[1], desc, enabled))
     for y, name, on in sorted(groups, key=lambda group: (group[0], group[1])):
@@ -406,6 +469,12 @@ def read_strip(el) -> dict:
     s["sends"], s["inserts"] = sends, inserts
     s["empty_fx_rows"] = sorted(empty_fx)
     s["sends_complete"] = sends_complete and not knobs and not unpositioned_knob
+    if not send_slots_complete or knobs:
+        s["send_slots_complete"] = False
+        for send in sends:
+            send["slot"] = None
+    if not insert_slots_complete:
+        s["insert_slots_complete"] = False
     if unclassified:
         s["unclassified_slots"] = unclassified
     if unread_controls:
@@ -500,7 +569,8 @@ def read_mixer(root, pid: int, win, view: str, only=None) -> tuple[list[dict], b
                 midi.append(p)
             else:
                 # Each empty audio effect row above this plug-in occupies a physical slot.
-                slot = len(fx) + 1 + sum(empty_y < y - 6 for empty_y in empty_fx)
+                slot = (len(fx) + 1 + sum(empty_y < y - 6 for empty_y in empty_fx)
+                        if s.get("insert_slots_complete", True) else None)
                 fx.append({"slot": slot, **p})
         s["instrument"], s["midi_fx"], s["inserts"] = inst, midi, fx
     return [got.get(i, {"name": names[i], "unread": True}) for i in range(len(strips))], len(got) == len(wanted)
@@ -536,6 +606,14 @@ def _pair(left: list[str | None], right: list[str | None], *, allow_renamed: boo
     return pairs
 
 
+def _live_timing_complete(region: dict) -> bool:
+    # Keep the size description as text. It does not verify an exact musical end position.
+    start, end = region["start"], region["end"]
+    if start is None or end is None:
+        return False
+    return tuple(map(int, start.split("."))) <= tuple(map(int, end.split(".")))
+
+
 def take(root, pid: int) -> dict:
     started = time.time()
     win = L.main_window(root)
@@ -552,7 +630,7 @@ def take(root, pid: int) -> dict:
         warnings.append(f"Could not match {len(unmapped)} populated region lanes to tracks. "
                         "Region counts may be incomplete.")
     unknown_timing = sorted(number for number, regions in live.items()
-                            if any(region["start"] is None for region in regions))
+                            if not all(_live_timing_complete(region) for region in regions))
     if unknown_timing:
         warnings.append(f"Could not read region timing for some regions on tracks {unknown_timing}.")
     path, saved, saved_at = None, None, None
@@ -569,10 +647,7 @@ def take(root, pid: int) -> dict:
             saved_at = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(os.path.getmtime(path)))
         except (OSError, ValueError, struct.error, AttributeError, TypeError, IndexError):
             warnings.append("Could not read saved project data")
-    existing = _mixer_window(root)
-    if existing and str(ax.title(existing)).rsplit(" - Mixer", 1)[0] != str(ax.title(win)).rsplit(" - Tracks", 1)[0]:
-        raise RuntimeError("Close the other project’s Mixer before taking a snapshot")
-    mixer, opened = _open_mixer(root)
+    mixer, opened = _open_mixer(root, win)
     view = _view(mixer)
     try:
         strips, complete = read_mixer(root, pid, mixer, "Tracks")
@@ -670,6 +745,10 @@ def take(root, pid: int) -> dict:
                           if s.get("slot_classification_complete") is False}
     for view_name in sorted(uncalibrated_views):
         warnings.append(f"Mixer {view_name} slot classification is incomplete because the input row could not be read.")
+    if any(s.get("insert_slots_complete") is False for s in published_strips):
+        warnings.append("Some mixer insert indices are unknown because slot positions could not be read.")
+    if any(s.get("send_slots_complete") is False for s in published_strips):
+        warnings.append("Some mixer send indices are unknown because slot positions could not be verified.")
     incomplete_strips = [s for s in published_strips if s.get("sends_complete") is False or s.get("unread_controls")]
     if incomplete_strips:
         warnings.append(f"Some mixer sends, slots, or control states have incomplete readback on "

@@ -3,21 +3,25 @@ import pytest
 from logic_mcp import snapshot
 
 
-def test_send_slot_preserves_empty_rows(monkeypatch):
+@pytest.mark.parametrize(("empty_y", "slot"), [(350, 2), (None, None)])
+def test_send_slot_preserves_empty_rows(monkeypatch, empty_y, slot):
     ax = snapshot.ax
     monkeypatch.setattr(ax, "children", lambda e: e.get("kids", []))
     monkeypatch.setattr(ax, "role", lambda e: e.get("role"))
     monkeypatch.setattr(ax, "desc", lambda e: e["desc"])
     monkeypatch.setattr(ax, "attr", lambda e, key: e.get(key))
     monkeypatch.setattr(ax, "value", lambda e: False)
-    monkeypatch.setattr(snapshot.screen, "element_rect", lambda e: (0, e["y"], 0, 0))
+    monkeypatch.setattr(snapshot.screen, "element_rect", lambda e: (0, e["y"], 0, 0) if e["y"] is not None else None)
     def empty(y):
         return dict(role="AXButton", desc="send button", y=y)
 
     strip = {"kids": [empty(392), dict(role="AXGroup", desc="Bus 1", y=371,
                                       kids=[dict(desc="bypass")]),
-                      empty(350), dict(desc="send knob", y=373, AXValueDescription="-19.9")]}
-    assert snapshot.read_strip(strip)["sends"][0]["slot"] == 2
+                      empty(empty_y), dict(desc="send knob", y=373, AXValueDescription="-19.9")]}
+    result = snapshot.read_strip(strip)
+    assert result["sends"][0]["slot"] == slot
+    assert result["sends"][0]["level_db"] == -19.9
+    assert result["sends_complete"] is (empty_y is not None)
     strip["kids"].pop(2)
     assert snapshot.read_strip(strip)["sends"][0]["slot"] == 1
 
@@ -67,9 +71,10 @@ def test_bypass_group_without_geometry_leaves_neighboring_slots_readable(monkeyp
     result = snapshot.read_strip(strip)
     assert result["unclassified_slots"] == [{"name": "Unknown", "enabled": False}]
     assert result["inserts"] == [{"y": 160, "name": "Compressor", "enabled": True}]
-    assert result["sends"] == [{"slot": 1, "bus": "Bus 1", "level_text": "-12.0 dB",
+    assert result["sends"] == [{"slot": None, "bus": "Bus 1", "level_text": "-12.0 dB",
                                 "level_db": -12.0, "enabled": True}]
     assert result["sends_complete"] is False
+    assert result["insert_slots_complete"] is False
 
 
 def test_unreadable_bypass_and_mixer_switches_remain_unknown(monkeypatch):

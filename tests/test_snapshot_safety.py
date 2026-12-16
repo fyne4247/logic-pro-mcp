@@ -115,7 +115,7 @@ def test_snapshot_warns_about_unknown_saved_timing_on_hidden_tracks(monkeypatch,
     monkeypatch.setattr(snapshot, "read_regions", lambda _: ({1: []}, []))
     monkeypatch.setattr(snapshot, "project_data_path", lambda _: str(path))
     monkeypatch.setattr(snapshot, "_mixer_window", lambda _: None)
-    monkeypatch.setattr(snapshot, "_open_mixer", lambda _: (object(), False))
+    monkeypatch.setattr(snapshot, "_open_mixer", lambda *_: (object(), False))
     monkeypatch.setattr(snapshot, "_view", lambda *args: "Tracks")
     monkeypatch.setattr(snapshot.ax, "title", lambda _: "Test Project - Tracks")
 
