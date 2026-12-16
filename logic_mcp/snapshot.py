@@ -312,6 +312,7 @@ def read_strip(el) -> dict:
     """One mixer strip. Slots are classified by neighbours and geometry, not by child order."""
     s: dict = {"name": None}
     groups, knobs, empty_sends = [], [], []
+    sends, inserts, unclassified = [], [], []
     empty_fx = set()
     sends_complete = True
     unpositioned_knob = False
@@ -356,8 +357,13 @@ def read_strip(el) -> dict:
                 mode, _, rest = desc.partition(",")
                 s["automation_mode"], s["automation_enabled"] = mode, "enabled" in rest
             elif "bypass" in kids:
-                groups.append((screen.element_rect(c)[1], desc, not kids["bypass"]))
-    sends, inserts, unclassified = [], [], []
+                rect = screen.element_rect(c)
+                enabled = not kids["bypass"]
+                if rect is None:
+                    unclassified.append({"name": desc, "enabled": enabled})
+                    sends_complete = False
+                else:
+                    groups.append((rect[1], desc, enabled))
     for y, name, on in sorted(groups):
         knob_index = next((j for j, (ky, _) in enumerate(knobs) if abs(ky - y) < 6), None)
         if knob_index is not None:
@@ -627,7 +633,8 @@ def take(root, pid: int) -> dict:
     incomplete_sends = sum(s.get("sends_complete") is False for s in other_strips)
     incomplete_sends += sum((t["strip"] or {}).get("sends_complete") is False for t in tracks)
     if incomplete_sends:
-        warnings.append(f"Some mixer sends have unreadable levels, positions, or destinations on {incomplete_sends} strips.")
+        warnings.append(f"Some mixer sends or slots have unreadable levels, positions, or destinations "
+                        f"on {incomplete_sends} strips.")
     return {"project": str(ax.title(win)), "taken_at": time.strftime("%Y-%m-%d %H:%M:%S"),
             "seconds": round(time.time() - started, 1), "project_last_saved": saved_at,
             "stack_parents": "from the last save; track list matches the live one" if match else None,

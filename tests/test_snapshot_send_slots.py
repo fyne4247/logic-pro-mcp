@@ -47,3 +47,26 @@ def test_send_knob_presence_is_independent_of_level_readback(monkeypatch, text, 
                                     "level_db": None, "enabled": True}]
     assert result["inserts"] == []
     assert result["sends_complete"] is complete
+
+
+def test_bypass_group_without_geometry_leaves_neighboring_slots_readable(monkeypatch):
+    ax = snapshot.ax
+    monkeypatch.setattr(ax, "children", lambda el: el.get("kids", []))
+    monkeypatch.setattr(ax, "role", lambda el: el.get("role"))
+    monkeypatch.setattr(ax, "desc", lambda el: el["desc"])
+    monkeypatch.setattr(ax, "attr", lambda el, key: el.get(key))
+    monkeypatch.setattr(ax, "value", lambda el: el.get("value"))
+    monkeypatch.setattr(snapshot.screen, "element_rect",
+                        lambda el: (0, el["y"], 10, 10) if "y" in el else None)
+    strip = {"kids": [
+        {"role": "AXGroup", "desc": "Unknown", "kids": [{"desc": "bypass", "value": True}]},
+        {"role": "AXGroup", "desc": "Compressor", "y": 160, "kids": [{"desc": "bypass", "value": False}]},
+        {"role": "AXGroup", "desc": "B 1", "y": 371, "kids": [{"desc": "bypass", "value": False}]},
+        {"desc": "send knob", "y": 373, "AXValueDescription": "-12.0 dB"},
+    ]}
+    result = snapshot.read_strip(strip)
+    assert result["unclassified_slots"] == [{"name": "Unknown", "enabled": False}]
+    assert result["inserts"] == [{"y": 160, "name": "Compressor", "enabled": True}]
+    assert result["sends"] == [{"slot": 1, "bus": "Bus 1", "level_text": "-12.0 dB",
+                                "level_db": -12.0, "enabled": True}]
+    assert result["sends_complete"] is False
