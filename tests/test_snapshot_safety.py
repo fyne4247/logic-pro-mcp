@@ -111,13 +111,16 @@ def test_snapshot_warns_about_unknown_saved_timing_on_hidden_tracks(monkeypatch,
     (tmp_path / "MetaData.plist").write_bytes(b'<plist version="1.0"><dict/></plist>')
     monkeypatch.setattr(snapshot.L, "main_window", lambda _: object())
     monkeypatch.setattr(snapshot.L, "tracks_area", lambda _: object())
-    monkeypatch.setattr(snapshot, "headers", lambda _: [{"number": 1, "name": "Parent", "state": ""}])
+    monkeypatch.setattr(snapshot, "headers", lambda _: [{"number": 1, "name": "Parent", "state": "",
+                                                         "item": {"AXDisclosing": False}}])
     monkeypatch.setattr(snapshot, "read_regions", lambda _: ({1: []}, []))
     monkeypatch.setattr(snapshot, "project_data_path", lambda _: str(path))
     monkeypatch.setattr(snapshot, "_mixer_window", lambda _: None)
     monkeypatch.setattr(snapshot, "_open_mixer", lambda *_: (object(), False))
     monkeypatch.setattr(snapshot, "_view", lambda *args: "Tracks")
     monkeypatch.setattr(snapshot.ax, "title", lambda _: "Test Project - Tracks")
+    monkeypatch.setattr(snapshot.ax, "attr", lambda el, key: el.get(key))
+    monkeypatch.setattr(snapshot.ax, "find", lambda *args, **kwargs: None)
 
     def read_mixer(root, pid, win, view, only=None):
         if view == "Tracks":

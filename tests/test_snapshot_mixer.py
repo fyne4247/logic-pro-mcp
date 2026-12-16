@@ -6,6 +6,27 @@ import pytest
 from logic_mcp import snapshot
 
 
+@pytest.mark.parametrize(("desc", "text", "value", "expected"), [
+    ("pan", "L23", None, -23), ("pan", " C ", None, 0), ("stereo pan", "r40", None, 40),
+    ("pan", "L64", None, -64), ("pan", "R63", None, 63), ("pan", "R64", None, None),
+    ("pan", None, 0, 0), ("stereo pan", "unavailable", -29, -29), ("pan", "−3.5", None, -3.5),
+    ("pan", "unavailable", "nan", None), ("pan", None, None, None), ("pan", "L23", 41, -23),
+])
+def test_pan_uses_signed_mixer_units_and_marks_unreadable_controls(monkeypatch, desc, text, value, expected):
+    control = {"desc": desc, "AXValueDescription": text, "value": value}
+    monkeypatch.setattr(snapshot.ax, "children", lambda el: el.get("kids", []))
+    monkeypatch.setattr(snapshot.ax, "role", lambda el: el.get("role"))
+    monkeypatch.setattr(snapshot.ax, "desc", lambda el: el["desc"])
+    monkeypatch.setattr(snapshot.ax, "attr", lambda el, key: el.get(key))
+    monkeypatch.setattr(snapshot.ax, "value", lambda el: el.get("value"))
+
+    strip = snapshot.read_strip({"kids": [control]})
+
+    assert strip["pan"] == expected
+    assert strip["pan_kind"] == desc
+    assert ("pan" in strip.get("unread_controls", [])) is (expected is None)
+
+
 def test_take_refuses_to_pair_single_view_strips_after_a_failed_switch(monkeypatch):
     win, mixer = object(), object()
     calls = []
@@ -177,6 +198,7 @@ def test_snapshot_collects_all_only_strips_or_reports_partial_coverage(monkeypat
     heads = [{"number": 1, "name": "Vocal", "state": ""}, {"number": 2, "name": "Stereo Out", "state": ""}]
     path = tmp_path / "ProjectData"
     if scenario == "hidden":
+        heads[0]["item"] = {"AXDisclosing": False}
         heads[1]["number"] = 3
         all_strips.insert(1, {"name": "Hidden Keys", "instrument": {"name": "Piano"}})
         path.touch()
@@ -213,6 +235,8 @@ def test_snapshot_collects_all_only_strips_or_reports_partial_coverage(monkeypat
     original_view = None if scenario == "unknown_original_view" else "Single"
     monkeypatch.setattr(snapshot, "_view", lambda _, view=None: calls.append(view) if view else original_view)
     monkeypatch.setattr(snapshot.ax, "title", lambda _: "Test Project - Tracks")
+    monkeypatch.setattr(snapshot.ax, "attr", lambda el, key: el.get(key))
+    monkeypatch.setattr(snapshot.ax, "find", lambda *args, **kwargs: None)
     monkeypatch.setattr(snapshot, "read_mixer", read_mixer)
 
     result = snapshot.take(object(), 123)
@@ -242,3 +266,60 @@ def test_snapshot_collects_all_only_strips_or_reports_partial_coverage(monkeypat
     cached = server.logic_snapshot.__wrapped__(action="other_strips")
     assert cached["complete"] is result["other_strips_complete"]
     assert cached["strips"] == result["other_strips"]
+
+
+@pytest.mark.parametrize(("disclosing", "triangle_value", "expected_hidden"), [
+    (False, None, [2, 3]), (None, "0", [2, 3]), (True, None, []), (None, None, []), (False, "1", []),
+])
+def test_saved_only_tracks_need_verified_collapsed_ancestry(monkeypatch, tmp_path, disclosing, triangle_value, expected_hidden):
+    win = object()
+    stack = {"AXDisclosing": disclosing}
+    if triangle_value is not None:
+        stack["triangle"] = {"value": triangle_value}
+    heads = [{"number": 1, "name": "Stack", "state": "", "item": stack},
+             {"number": 4, "name": "Following", "state": "", "item": {}}]
+    saved = [
+        {"number": number, "name": name, "object_id": number, "depth": depth, "parent": parent,
+         "regions": [{"name": name, "start": "1.1.1.1"}] if number in (2, 3, 5) else []}
+        for number, name, depth, parent in [(1, "Stack", 0, None), (2, "Nested stack", 1, 1),
+                                           (3, "Child", 2, 2), (4, "Following", 0, None),
+                                           (5, "Deleted top-level", 0, None)]
+    ]
+    data_path = tmp_path / "ProjectData"
+    data_path.touch()
+    (tmp_path / "MetaData.plist").write_bytes(b'<plist version="1.0"><dict/></plist>')
+    track_strips = [{"name": h["name"]} for h in heads]
+    all_strips = [{"name": f["name"]} for f in saved]
+
+    def read_mixer(root, pid, mixer, view, only=None):
+        if view == "Tracks":
+            return track_strips, True
+        assert only([s["name"] for s in all_strips]) == {1, 2, 4}
+        return all_strips, True
+
+    monkeypatch.setattr(snapshot.L, "main_window", lambda _: win)
+    monkeypatch.setattr(snapshot.L, "tracks_area", lambda _: object())
+    monkeypatch.setattr(snapshot, "headers", lambda _: heads)
+    monkeypatch.setattr(snapshot, "read_regions", lambda _: ({1: [], 4: []}, []))
+    monkeypatch.setattr(snapshot, "project_data_path", lambda _: str(data_path))
+    monkeypatch.setattr(snapshot, "read_file", lambda *_: {
+        "tracks": saved, "mixer_order": [(f["object_id"], f["name"]) for f in saved],
+    })
+    monkeypatch.setattr(snapshot, "_open_mixer", lambda *_: (object(), False))
+    monkeypatch.setattr(snapshot, "_view", lambda *_: "Tracks")
+    monkeypatch.setattr(snapshot, "read_mixer", read_mixer)
+    monkeypatch.setattr(snapshot.ax, "title", lambda _: "Test Project - Tracks")
+    monkeypatch.setattr(snapshot.ax, "attr", lambda el, key: el.get(key))
+    monkeypatch.setattr(snapshot.ax, "find", lambda el, **_: el.get("triangle"))
+    monkeypatch.setattr(snapshot.ax, "value", lambda el: el.get("value"))
+
+    result = snapshot.take(object(), 123)
+
+    assert result["hidden_tracks"] == expected_hidden
+    assert sum(len(track["regions"]) for track in result["tracks"]) == len(expected_hidden)
+    assert [track["number"] for track in result["tracks"]] == [1, *expected_hidden, 4]
+    assert result["tracks"][-1]["stack_parent"] is None
+    assert result["tracks"][-1]["depth"] == 0
+    assert "Deleted top-level" in [strip["name"] for strip in result["other_strips"]]
+    unverified = [5] if expected_hidden else [2, 3, 5]
+    assert any("collapsed" in warning and str(unverified) in warning for warning in result["warnings"])

@@ -363,6 +363,22 @@ def _number(text):
         return None
 
 
+def _pan_value(description, value) -> float | None:
+    text = str(description or "").strip().upper()
+    if text in ("C", "CENTER", "CENTRE"):
+        return 0.0
+    direction = re.fullmatch(r"([LR])\s*(\d+(?:[.,]\d+)?)", text)
+    if direction:
+        amount = float(direction[2].replace(",", "."))
+        pan = -amount if direction[1] == "L" else amount
+    else:
+        pan = _number(text)
+    if pan is not None and -64 <= pan <= 63:
+        return pan
+    pan = _number(value)
+    return pan if pan is not None and -64 <= pan <= 63 else None
+
+
 def _is_input_slot(desc, help_text):
     return desc == "input" or help_text.startswith("Input slot")
 
@@ -399,7 +415,9 @@ def read_strip(el) -> dict:
             s["volume_text"] = ax.attr(c, "AXValueDescription")
             s["volume_db"] = _number(s["volume_text"])
         elif desc in ("pan", "stereo pan"):
-            s["pan"], s["pan_kind"] = _number(ax.attr(c, "AXValueDescription")), desc
+            s["pan"], s["pan_kind"] = _pan_value(ax.attr(c, "AXValueDescription"), ax.value(c)), desc
+            if s["pan"] is None:
+                unread_controls.add("pan")
         elif role == "AXButton" and desc == "send button":
             rect = screen.element_rect(c)
             if rect is None:
@@ -614,6 +632,28 @@ def _live_timing_complete(region: dict) -> bool:
     return tuple(map(int, start.split("."))) <= tuple(map(int, end.split(".")))
 
 
+def _stack_is_collapsed(item) -> bool:
+    if item is None:
+        return False
+    values = [ax.attr(item, "AXDisclosing")]
+    disclosure = ax.find(item, role_="AXDisclosureTriangle", max_depth=1)
+    if disclosure is not None:
+        values.extend((ax.attr(disclosure, "AXDisclosing"), ax.attr(disclosure, "AXExpanded"), ax.value(disclosure)))
+    expanded = {L._truthy(value) for value in values} - {None}
+    return expanded == {False}
+
+
+def _beneath_collapsed_stack(track: dict, saved_tracks: dict[int, dict], collapsed: dict[int, bool]) -> bool:
+    while track["depth"] > 0:
+        parent = saved_tracks.get(track["parent"])
+        if parent is None or parent["number"] >= track["number"] or parent["depth"] != track["depth"] - 1:
+            return False
+        if parent["number"] in collapsed:
+            return collapsed[parent["number"]]
+        track = parent
+    return False
+
+
 def take(root, pid: int) -> dict:
     started = time.time()
     win = L.main_window(root)
@@ -647,6 +687,9 @@ def take(root, pid: int) -> dict:
             saved_at = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(os.path.getmtime(path)))
         except (OSError, ValueError, struct.error, AttributeError, TypeError, IndexError):
             warnings.append("Could not read saved project data")
+    saved_tracks = {f["number"]: f for f in saved["tracks"]} if saved is not None else {}
+    parents = {f["parent"] for f in saved_tracks.values()}
+    collapsed = {h["number"]: _stack_is_collapsed(h.get("item")) for h in heads if h["number"] in parents}
     mixer, opened = _open_mixer(root, win)
     view = _view(mixer)
     try:
@@ -657,13 +700,23 @@ def take(root, pid: int) -> dict:
                    "regions_complete": h["number"] in live and h["number"] not in unknown_timing,
                    "strip": {"mixer_position": pair[i] + 1, **strips[pair[i]]} if i in pair else None}
                   for i, h in enumerate(heads)]
-        by_number = {t["number"]: t for t in tracks}
-        match = saved is not None and len(saved["tracks"]) >= len(tracks) and all(
-            t["number"] <= len(saved["tracks"]) and
-            saved["tracks"][t["number"] - 1]["name"] is not None and
-            saved["tracks"][t["number"] - 1]["name"]
+        live_numbers = {t["number"] for t in tracks}
+        match = all(
+            t["number"] in saved_tracks and saved_tracks[t["number"]]["name"] is not None and
+            saved_tracks[t["number"]]["name"]
             in (t["name"], (t["strip"] or {}).get("name")) for t in tracks)
-        hidden = [f for f in saved["tracks"] if f["number"] not in by_number] if match else []
+        hidden = []
+        if match:
+            unverified = []
+            for number in sorted(saved_tracks.keys() - live_numbers):
+                f = saved_tracks[number]
+                if _beneath_collapsed_stack(f, saved_tracks, collapsed):
+                    hidden.append(f)
+                else:
+                    unverified.append(number)
+            if unverified:
+                warnings.append(f"Omitted saved tracks {unverified} because their membership in a collapsed stack "
+                                "could not be verified.")
         track_names = [strip["name"] for strip in strips]
         where: dict[int, int] = {}
         extra_positions: set[int] = set()
@@ -718,8 +771,16 @@ def take(root, pid: int) -> dict:
             if unknown_saved_timing:
                 warnings.append(f"Could not read saved region timing for some regions on tracks {unknown_saved_timing}.")
             tracks.sort(key=lambda t: t["number"])
-            for t, f in zip(tracks, saved["tracks"]):
+            included_numbers = {t["number"] for t in tracks}
+            unverified_parents = []
+            for t in tracks:
+                f = saved_tracks[t["number"]]
+                if f["parent"] is not None and f["parent"] not in included_numbers:
+                    unverified_parents.append(t["number"])
+                    continue
                 t["depth"], t["stack_parent"] = f["depth"], f["parent"]
+            if unverified_parents:
+                warnings.append(f"Could not verify saved stack parents for tracks {unverified_parents}.")
         else:
             warnings.append("the saved track list differs from the live one (or is unreadable), so stack "
                             "parents and tracks in collapsed stacks are omitted; save and run again")
@@ -758,7 +819,7 @@ def take(root, pid: int) -> dict:
             warnings.append(f"Unreadable Mixer control states: {', '.join(control_names)}.")
     return {"project": str(ax.title(win)), "taken_at": time.strftime("%Y-%m-%d %H:%M:%S"),
             "seconds": round(time.time() - started, 1), "project_last_saved": saved_at,
-            "stack_parents": "from the last save; track list matches the live one" if match else None,
+            "stack_parents": "from the last save; visible track numbers and names agree" if match else None,
             "hidden_tracks": [t["number"] for t in tracks if t["hidden_in_stack"]],
             "strip_name_differs": renamed, "warnings": warnings, "tracks": tracks,
             "unmapped_region_lanes": unmapped,
