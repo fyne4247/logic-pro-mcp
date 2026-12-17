@@ -1234,9 +1234,13 @@ def logic_snapshot(
         return fail("snapshot", f"no track number {track} in the snapshot")
     if action == "track":
         return ok("snapshot", taken_at=_snapshot["taken_at"], track=hit)
+    saved_region_info = {}
+    if hit.get("regions_source") == "last save":
+        saved_region_info = {"regions_source": hit["regions_source"], "hidden_in_stack": hit["hidden_in_stack"],
+                             "project_last_saved": _snapshot["project_last_saved"]}
     return ok("snapshot", taken_at=_snapshot["taken_at"], number=track, name=hit["name"],
               regions=hit["regions"], regions_complete=hit.get("regions_complete"),
-              regions_warning=hit.get("regions_warning"))
+              regions_warning=hit.get("regions_warning"), **saved_region_info)
 
 
 @mcp.resource("logic://regions")

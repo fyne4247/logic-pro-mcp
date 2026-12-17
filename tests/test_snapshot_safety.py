@@ -178,6 +178,14 @@ def test_saved_region_timing_requires_a_start_and_extent(monkeypatch, tmp_path, 
     cached = server.logic_snapshot.__wrapped__(action="regions", track=2)
     assert cached["regions_complete"] is complete
     assert cached["regions"] == [region]
+    assert cached["hidden_in_stack"] is True
+    assert cached["regions_source"] == "last save"
+    assert cached["project_last_saved"] == result["project_last_saved"]
+    assert cached["project_last_saved"] is not None
+    live = server.logic_snapshot.__wrapped__(action="regions", track=1)
+    assert live["regions"] == []
+    assert "regions_source" not in live
+    assert "project_last_saved" not in live
 
 
 def test_snapshot_file_is_private_and_does_not_replace_existing_file(tmp_path):

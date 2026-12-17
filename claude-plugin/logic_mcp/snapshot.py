@@ -813,7 +813,7 @@ def take(root, pid: int) -> dict:
                 extra_positions.update(j for j, name in enumerate(names) if j not in existing_positions
                                        and name not in remaining and (name or not remaining))
             if hidden:
-                p = _pair([n for _, n in saved["mixer_order"]], names)
+                p = _pair([n for _, n in saved["mixer_order"]], names, allow_renamed=False)
                 at = {oid: p.get(i) for i, (oid, _) in enumerate(saved["mixer_order"])}
                 where.update({f["number"]: at[f["object_id"]] for f in hidden
                               if at.get(f["object_id"]) in extra_positions})
@@ -870,9 +870,12 @@ def take(root, pid: int) -> dict:
             ax.press(ax.attr(mixer, "AXCloseButton"))
     if not complete:
         warnings.append("Some Mixer Tracks strips could not be read. They are marked unread.")
-    missing = [t["number"] for t in tracks if t["strip"] is None]
+    missing = [t["number"] for t in tracks if t["strip"] is None and not t["hidden_in_stack"]]
     if missing:
         warnings.append(f"no mixer strip matched for tracks {missing}")
+    hidden_unmatched = [t["number"] for t in tracks if t["strip"] is None and t["hidden_in_stack"]]
+    if hidden_unmatched:
+        warnings.append(f"Could not verify Mixer All strip matches for hidden tracks {hidden_unmatched}.")
     renamed = [t["number"] for t in tracks if t["strip"] and t["strip"].get("name") != t["name"]]
     used = set(pair.values())
     other_strips = [{"mixer_position": j + 1, "mixer_view": "Tracks", **s}

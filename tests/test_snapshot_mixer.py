@@ -189,7 +189,8 @@ def test_insert_indices_require_readable_empty_effect_rows(monkeypatch, empty_y,
     assert strips[0].get("insert_slots_complete", True) is (empty_y is not None)
 
 
-@pytest.mark.parametrize("scenario", ["no_hidden", "hidden", "ambiguous", "unavailable", "unknown_original_view"])
+@pytest.mark.parametrize("scenario", ["no_hidden", "hidden", "replaced_hidden", "ambiguous", "unavailable",
+                                      "unknown_original_view"])
 def test_snapshot_collects_all_only_strips_or_reports_partial_coverage(monkeypatch, tmp_path, scenario):
     track_strips = [{"name": "Vocal", "slot_classification_complete": False},
                     {"name": "Shared", "sends_complete": False}, {"name": "Stereo Out"}]
@@ -197,10 +198,13 @@ def test_snapshot_collects_all_only_strips_or_reports_partial_coverage(monkeypat
                                  "slot_classification_complete": False, "insert_slots_complete": False}]
     heads = [{"number": 1, "name": "Vocal", "state": ""}, {"number": 2, "name": "Stereo Out", "state": ""}]
     path = tmp_path / "ProjectData"
-    if scenario == "hidden":
+    has_hidden_track = scenario in ("hidden", "replaced_hidden")
+    if has_hidden_track:
         heads[0]["item"] = {"AXDisclosing": False}
         heads[1]["number"] = 3
-        all_strips.insert(1, {"name": "Hidden Keys", "instrument": {"name": "Piano"}})
+        hidden_strip = ({"name": "Hidden Keys", "instrument": {"name": "Piano"}} if scenario == "hidden"
+                        else {"name": "Live Reverb Aux", "volume_db": -13, "inserts": [{"name": "Space Designer"}]})
+        all_strips.insert(1, hidden_strip)
         path.touch()
         (tmp_path / "MetaData.plist").write_bytes(b'<plist version="1.0"><dict/></plist>')
         monkeypatch.setattr(snapshot, "read_file", lambda *_: {
@@ -229,7 +233,7 @@ def test_snapshot_collects_all_only_strips_or_reports_partial_coverage(monkeypat
     monkeypatch.setattr(snapshot.L, "tracks_area", lambda _: object())
     monkeypatch.setattr(snapshot, "headers", lambda _: heads)
     monkeypatch.setattr(snapshot, "read_regions", lambda *_: ({h["number"]: [] for h in heads}, [], []))
-    monkeypatch.setattr(snapshot, "project_data_path", lambda _: str(path) if scenario == "hidden" else None)
+    monkeypatch.setattr(snapshot, "project_data_path", lambda _: str(path) if has_hidden_track else None)
     monkeypatch.setattr(snapshot, "_mixer_window", lambda _: None)
     monkeypatch.setattr(snapshot, "_open_mixer", lambda *_: (object(), False))
     original_view = None if scenario == "unknown_original_view" else "Single"
@@ -242,20 +246,29 @@ def test_snapshot_collects_all_only_strips_or_reports_partial_coverage(monkeypat
     result = snapshot.take(object(), 123)
 
     assert calls == (["Tracks"] if original_view is None else ["Tracks", "All", "Single"])
-    assert result["other_strips_complete"] is (scenario in ("no_hidden", "hidden"))
+    assert result["other_strips_complete"] is (scenario in ("no_hidden", "hidden", "replaced_hidden"))
     all_available = scenario not in ("unavailable", "unknown_original_view")
-    expected = ["Shared", "All-only bus"] if all_available else ["Shared"]
+    expected = ["Shared"]
+    if scenario == "replaced_hidden":
+        expected.append("Live Reverb Aux")
+    if all_available:
+        expected.append("All-only bus")
     assert [strip["name"] for strip in result["other_strips"]] == expected
     if all_available:
-        assert result["other_strips"][1]["output"] == "Bus 9"
-        assert result["other_strips"][1]["mixer_view"] == "All"
+        assert result["other_strips"][-1]["output"] == "Bus 9"
+        assert result["other_strips"][-1]["mixer_view"] == "All"
         assert any("bypass" in warning for warning in result["warnings"])
     assert any("Mixer Tracks" in warning and "input row" in warning for warning in result["warnings"])
     assert any("Mixer All" in warning and "input row" in warning for warning in result["warnings"]) is all_available
     assert any("insert indices are unknown" in warning for warning in result["warnings"]) is all_available
-    if scenario == "hidden":
+    if has_hidden_track:
         assert result["hidden_tracks"] == [2]
+    if scenario == "hidden":
         assert result["tracks"][1]["strip"]["instrument"] == {"name": "Piano"}
+    if scenario == "replaced_hidden":
+        assert result["tracks"][1]["strip"] is None
+        assert result["other_strips"][1] == {"mixer_view": "All", "mixer_position": 2, **hidden_strip}
+        assert any("Mixer All strip matches for hidden tracks [2]" in warning for warning in result["warnings"])
     assert any("mixer sends" in warning for warning in result["warnings"])
     if not result["other_strips_complete"]:
         assert any("Mixer All" in warning for warning in result["warnings"])
