@@ -279,6 +279,12 @@ def test_snapshot_collects_all_only_strips_or_reports_partial_coverage(monkeypat
     cached = server.logic_snapshot.__wrapped__(action="other_strips")
     assert cached["complete"] is result["other_strips_complete"]
     assert cached["strips"] == result["other_strips"]
+    if scenario == "replaced_hidden":
+        cached_tracks = server.logic_snapshot.__wrapped__(action="tracks")["tracks"]
+        hidden = next(track for track in cached_tracks if track["number"] == 2)
+        assert hidden["inserts"] is None
+        assert hidden["sends"] is None
+        assert hidden["mixer_warnings"] == ["No Mixer strip could be matched to this track."]
 
 
 @pytest.mark.parametrize(("disclosing", "triangle_value", "expected_hidden"), [

@@ -114,8 +114,16 @@ def test_snapshot_mixer_child_reads_report_unknown_data_and_keep_readable_contro
     cached = server.logic_snapshot.__wrapped__(action="tracks")["tracks"][0]
     if case == "failed_strip":
         assert cached["inserts"] is None
-    if case in ("failed_strip", "failed_group"):
+        assert cached["sends"] is None
         assert cached["mixer_warnings"] == strip["mixer_warnings"]
+    if case == "empty_strip":
+        assert cached["inserts"] == cached["sends"] == 0
+        assert cached["mixer_warnings"] == []
+    if case == "failed_group":
+        assert cached["inserts"] == cached["sends"] == 1
+        assert cached["mixer_warnings"] == [*strip["mixer_warnings"],
+                                           "Insert and send counts include confirmed slots only."]
+    if case in ("failed_strip", "failed_group"):
         track = server.logic_snapshot.__wrapped__(action="track", track=1)["track"]
         assert track["strip"]["mixer_warnings"] == strip["mixer_warnings"]
     if case == "failed_all":

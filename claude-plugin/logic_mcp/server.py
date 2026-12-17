@@ -1218,12 +1218,20 @@ def logic_snapshot(
         rows = []
         for x in _snapshot["tracks"]:
             s = x["strip"] or {}
+            mixer_unavailable = x["strip"] is None or s.get("unread")
+            mixer_warnings = s.get("mixer_warnings", [])
+            if x["strip"] is None:
+                mixer_warnings = ["No Mixer strip could be matched to this track."]
+            elif s.get("unread") and not mixer_warnings:
+                mixer_warnings = ["Could not read the Mixer strip controls."]
+            elif s.get("unclassified_slots"):
+                mixer_warnings = [*mixer_warnings, "Insert and send counts include confirmed slots only."]
             rows.append({"number": x["number"], "name": x["name"], "parent": x.get("stack_parent"),
                          "db": s.get("volume_text"), "pan": s.get("pan"), "mute": s.get("mute"),
                          "output": s.get("output"),
-                         "inserts": None if s.get("unread") else len(s.get("inserts") or []),
-                         "sends": None if s.get("unread") else len(s.get("sends") or []),
-                         "mixer_warnings": s.get("mixer_warnings", []), "regions": len(x["regions"]),
+                         "inserts": None if mixer_unavailable else len(s.get("inserts") or []),
+                         "sends": None if mixer_unavailable else len(s.get("sends") or []),
+                         "mixer_warnings": mixer_warnings, "regions": len(x["regions"]),
                          "regions_complete": x.get("regions_complete"), "regions_warning": x.get("regions_warning")})
         return ok("snapshot", taken_at=_snapshot["taken_at"], tracks=rows)
     if action == "other_strips":
