@@ -1220,8 +1220,10 @@ def logic_snapshot(
             s = x["strip"] or {}
             rows.append({"number": x["number"], "name": x["name"], "parent": x.get("stack_parent"),
                          "db": s.get("volume_text"), "pan": s.get("pan"), "mute": s.get("mute"),
-                         "output": s.get("output"), "inserts": len(s.get("inserts") or []),
-                         "sends": len(s.get("sends") or []), "regions": len(x["regions"]),
+                         "output": s.get("output"),
+                         "inserts": None if s.get("unread") else len(s.get("inserts") or []),
+                         "sends": None if s.get("unread") else len(s.get("sends") or []),
+                         "mixer_warnings": s.get("mixer_warnings", []), "regions": len(x["regions"]),
                          "regions_complete": x.get("regions_complete"), "regions_warning": x.get("regions_warning")})
         return ok("snapshot", taken_at=_snapshot["taken_at"], tracks=rows)
     if action == "other_strips":

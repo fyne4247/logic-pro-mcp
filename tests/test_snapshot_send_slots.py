@@ -6,10 +6,10 @@ from logic_mcp import snapshot
 @pytest.mark.parametrize(("empty_y", "slot"), [(350, 2), (None, None)])
 def test_send_slot_preserves_empty_rows(monkeypatch, empty_y, slot):
     ax = snapshot.ax
-    monkeypatch.setattr(ax, "children", lambda e: e.get("kids", []))
     monkeypatch.setattr(ax, "role", lambda e: e.get("role"))
     monkeypatch.setattr(ax, "desc", lambda e: e["desc"])
-    monkeypatch.setattr(ax, "attr", lambda e, key: e.get(key))
+    monkeypatch.setattr(ax, "attr",
+                        lambda e, key: e.get("kids", []) if key == ax.A_CHILDREN else e.get(key))
     monkeypatch.setattr(ax, "value", lambda e: False)
     monkeypatch.setattr(snapshot.screen, "element_rect", lambda e: (0, e["y"], 0, 0) if e["y"] is not None else None)
     def empty(y):
@@ -31,10 +31,10 @@ def test_send_slot_preserves_empty_rows(monkeypatch, empty_y, slot):
 ])
 def test_send_knob_presence_is_independent_of_level_readback(monkeypatch, text, position, complete):
     ax = snapshot.ax
-    monkeypatch.setattr(ax, "children", lambda el: el.get("kids", []))
     monkeypatch.setattr(ax, "role", lambda el: el.get("role"))
     monkeypatch.setattr(ax, "desc", lambda el: el["desc"])
-    monkeypatch.setattr(ax, "attr", lambda el, key: el.get(key))
+    monkeypatch.setattr(ax, "attr",
+                        lambda el, key: el.get("kids", []) if key == ax.A_CHILDREN else el.get(key))
     monkeypatch.setattr(ax, "value", lambda el: el.get("value"))
     monkeypatch.setattr(snapshot.screen, "element_rect", lambda el: (0, el["y"], 10, 10) if el["y"] else None)
     strip = {"kids": [
@@ -55,10 +55,10 @@ def test_send_knob_presence_is_independent_of_level_readback(monkeypatch, text, 
 
 def test_bypass_group_without_geometry_leaves_neighboring_slots_readable(monkeypatch):
     ax = snapshot.ax
-    monkeypatch.setattr(ax, "children", lambda el: el.get("kids", []))
     monkeypatch.setattr(ax, "role", lambda el: el.get("role"))
     monkeypatch.setattr(ax, "desc", lambda el: el["desc"])
-    monkeypatch.setattr(ax, "attr", lambda el, key: el.get(key))
+    monkeypatch.setattr(ax, "attr",
+                        lambda el, key: el.get("kids", []) if key == ax.A_CHILDREN else el.get(key))
     monkeypatch.setattr(ax, "value", lambda el: el.get("value"))
     monkeypatch.setattr(snapshot.screen, "element_rect",
                         lambda el: (0, el["y"], 10, 10) if "y" in el else None)
@@ -79,10 +79,10 @@ def test_bypass_group_without_geometry_leaves_neighboring_slots_readable(monkeyp
 
 def test_unreadable_bypass_and_mixer_switches_remain_unknown(monkeypatch):
     ax = snapshot.ax
-    monkeypatch.setattr(ax, "children", lambda el: el.get("kids", []))
     monkeypatch.setattr(ax, "role", lambda el: el.get("role"))
     monkeypatch.setattr(ax, "desc", lambda el: el["desc"])
-    monkeypatch.setattr(ax, "attr", lambda el, key: el.get(key))
+    monkeypatch.setattr(ax, "attr",
+                        lambda el, key: el.get("kids", []) if key == ax.A_CHILDREN else el.get(key))
     monkeypatch.setattr(ax, "value", lambda el: el.get("value"))
     monkeypatch.setattr(snapshot.screen, "element_rect", lambda el: (0, el["y"], 10, 10) if "y" in el else None)
     strip = {"kids": [

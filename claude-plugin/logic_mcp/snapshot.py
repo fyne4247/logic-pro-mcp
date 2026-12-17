@@ -413,17 +413,23 @@ def _is_input_slot(desc, help_text):
     return desc == "input" or help_text.startswith("Input slot")
 
 
-def _input_row(strip) -> float | None:
-    for child in ax.children(strip):
+def _input_row(strip) -> tuple[float | None, bool]:
+    children = ax.attr(strip, ax.A_CHILDREN)
+    if children is None:
+        return None, False
+    for child in children:
         if _is_input_slot(ax.desc(child), str(ax.attr(child, "AXHelp") or "")):
             rect = screen.element_rect(child)
             if rect is not None:
-                return rect[1]
-    return None
+                return rect[1], True
+    return None, True
 
 
 def read_strip(el) -> dict:
     """One mixer strip. Slots are classified by neighbours and geometry, not by child order."""
+    children = ax.attr(el, ax.A_CHILDREN)
+    if children is None:
+        return {"name": None, "unread": True, "mixer_warnings": ["Could not read the Mixer strip controls."]}
     s: dict = {"name": None}
     groups, knobs, empty_sends = [], [], []
     sends, inserts, unclassified = [], [], []
@@ -432,7 +438,7 @@ def read_strip(el) -> dict:
     sends_complete = True
     send_slots_complete = insert_slots_complete = True
     unpositioned_knob = False
-    for c in ax.children(el):
+    for c in children:
         role, desc = ax.role(c), str(ax.desc(c) or "")
         hlp = str(ax.attr(c, "AXHelp") or "")
         if desc == "name":
@@ -476,7 +482,17 @@ def read_strip(el) -> dict:
             rect = screen.element_rect(c)
             s["input_y"], s["input"] = rect[1] if rect is not None else None, None if desc == "input" else desc
         elif role == "AXGroup":
-            kids = {ax.desc(k): ax.value(k) for k in ax.children(c)}
+            group_children = ax.attr(c, ax.A_CHILDREN)
+            if group_children is None:
+                rect = screen.element_rect(c)
+                unclassified.append({"name": desc or ax.title(c), "enabled": None,
+                                     "screen_y": rect[1] if rect is not None else None})
+                sends_complete = False
+                send_slots_complete = insert_slots_complete = False
+                s["mixer_warnings"] = ["Could not read some Mixer group controls. Their slots are unclassified "
+                                       "and insert and send indices are uncertain."]
+                continue
+            kids = {ax.desc(k): ax.value(k) for k in group_children}
             if "automation" in kids:
                 mode, _, rest = desc.partition(",")
                 s["automation_mode"] = mode
@@ -539,7 +555,10 @@ def read_mixer(root, pid: int, win, view: str, only=None) -> tuple[list[dict], b
     area = _strip_area(win)
     if area is None:
         raise RuntimeError("the Mixer publishes no strips")
-    strips, got = ax.children(area), {}
+    strips = ax.attr(area, ax.A_CHILDREN)
+    if strips is None:
+        raise RuntimeError(f"Could not read the Mixer {view} strip list")
+    got = {}
     names = [ax.value(ax.find(e, role_="AXTextField", desc_="name", max_depth=1)) for e in strips]
     wanted = set(range(len(strips)) if only is None else only(names))
     if not wanted:
@@ -548,6 +567,7 @@ def read_mixer(root, pid: int, win, view: str, only=None) -> tuple[list[dict], b
     if r is None:
         raise RuntimeError("Logic did not expose the Mixer window geometry")
     input_rows, checked_reference = [], set()
+    unread_reference = False
     pt = Quartz.CGPoint(r[0] + r[2] / 2, r[1] + r[3] - 28)      # the name row: scrolls, edits nothing
 
     def scroll(dx):
@@ -582,12 +602,14 @@ def read_mixer(root, pid: int, win, view: str, only=None) -> tuple[list[dict], b
                 if got[i]["name"] is None:
                     got[i]["name"] = names[i]
                 input_y = got[i].get("input_y")
+                unread_reference |= got[i].get("unread", False)
             else:
                 checked_reference.add(i)
-                input_y = _input_row(el)
+                input_y, reference_read = _input_row(el)
+                unread_reference |= not reference_read
             if input_y is not None:
                 input_rows.append(input_y)
-        if len(got) == len(wanted) and (only is None or input_rows or not any(s["inserts"] for s in got.values())):
+        if len(got) == len(wanted) and (only is None or input_rows or not any(s.get("inserts") for s in got.values())):
             break
         anchor = next(((el, rect[0]) for el in strips if (rect := screen.element_rect(el)) is not None), None)
         if anchor is None:
@@ -603,6 +625,8 @@ def read_mixer(root, pid: int, win, view: str, only=None) -> tuple[list[dict], b
     input_rows.sort()
     row = input_rows[len(input_rows) // 2] if input_rows else None
     for s in got.values():
+        if s.get("unread"):
+            continue
         s.pop("input_y", None)
         empty_fx = s.pop("empty_fx_rows")
         fx, midi, inst = [], [], None
@@ -620,8 +644,11 @@ def read_mixer(root, pid: int, win, view: str, only=None) -> tuple[list[dict], b
                 slot = (len(fx) + 1 + sum(empty_y < y - 6 for empty_y in empty_fx)
                         if s.get("insert_slots_complete", True) else None)
                 fx.append({"slot": slot, **p})
+        if s.get("slot_classification_complete") is False and unread_reference:
+            s.setdefault("mixer_warnings", []).append("Could not read some Mixer input reference strip controls.")
         s["instrument"], s["midi_fx"], s["inserts"] = inst, midi, fx
-    return [got.get(i, {"name": names[i], "unread": True}) for i in range(len(strips))], len(got) == len(wanted)
+    complete = len(got) == len(wanted) and not any(s.get("unread") for s in got.values())
+    return [got.get(i, {"name": names[i], "unread": True}) for i in range(len(strips))], complete
 
 
 def _pair(left: list[str | None], right: list[str | None], *, allow_renamed: bool = True) -> dict[int, int]:
@@ -804,7 +831,7 @@ def take(root, pid: int) -> dict:
                 if not views_match:
                     warnings.append("Mixer All coverage is incomplete: some strips could not be matched across views.")
                 if not all_complete:
-                    warnings.append("Some Mixer All strips could not be brought on screen; they are marked unread.")
+                    warnings.append("Some Mixer All strips could not be read. They are marked unread.")
         else:
             warnings.append("Mixer All coverage is incomplete: the original Mixer view could not be determined.")
         if match:
@@ -842,7 +869,7 @@ def take(root, pid: int) -> dict:
         if opened:
             ax.press(ax.attr(mixer, "AXCloseButton"))
     if not complete:
-        warnings.append("some mixer strips could not be brought on screen; they are marked unread")
+        warnings.append("Some Mixer Tracks strips could not be read. They are marked unread.")
     missing = [t["number"] for t in tracks if t["strip"] is None]
     if missing:
         warnings.append(f"no mixer strip matched for tracks {missing}")
@@ -854,12 +881,13 @@ def take(root, pid: int) -> dict:
     other_strips.extend({"mixer_position": j + 1, "mixer_view": "All", **all_strips[j]}
                         for j in sorted(extra_positions - hidden_positions))
     published_strips = other_strips + [t["strip"] for t in tracks if t["strip"] is not None]
+    warnings.extend(sorted({warning for s in published_strips for warning in s.get("mixer_warnings", [])}))
     uncalibrated_views = {s.get("mixer_view", "Tracks") for s in published_strips
                           if s.get("slot_classification_complete") is False}
     for view_name in sorted(uncalibrated_views):
         warnings.append(f"Mixer {view_name} slot classification is incomplete because the input row could not be read.")
     if any(s.get("insert_slots_complete") is False for s in published_strips):
-        warnings.append("Some mixer insert indices are unknown because slot positions could not be read.")
+        warnings.append("Some mixer insert indices are unknown because slot positions could not be verified.")
     if any(s.get("send_slots_complete") is False for s in published_strips):
         warnings.append("Some mixer send indices are unknown because slot positions could not be verified.")
     incomplete_strips = [s for s in published_strips if s.get("sends_complete") is False or s.get("unread_controls")]

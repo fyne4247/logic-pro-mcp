@@ -14,10 +14,10 @@ from logic_mcp import snapshot
 ])
 def test_pan_uses_signed_mixer_units_and_marks_unreadable_controls(monkeypatch, desc, text, value, expected):
     control = {"desc": desc, "AXValueDescription": text, "value": value}
-    monkeypatch.setattr(snapshot.ax, "children", lambda el: el.get("kids", []))
     monkeypatch.setattr(snapshot.ax, "role", lambda el: el.get("role"))
     monkeypatch.setattr(snapshot.ax, "desc", lambda el: el["desc"])
-    monkeypatch.setattr(snapshot.ax, "attr", lambda el, key: el.get(key))
+    monkeypatch.setattr(snapshot.ax, "attr",
+                        lambda el, key: el.get("kids", []) if key == snapshot.ax.A_CHILDREN else el.get(key))
     monkeypatch.setattr(snapshot.ax, "value", lambda el: el.get("value"))
 
     strip = snapshot.read_strip({"kids": [control]})
@@ -104,10 +104,10 @@ def test_mixer_read_calibrates_and_keeps_physical_insert_slots(monkeypatch, refe
     monkeypatch.setattr(snapshot.L, "raise_app", lambda *_, **__: True)
     monkeypatch.setattr(snapshot.L, "owns_point", lambda *_: True)
     monkeypatch.setattr(snapshot.time, "sleep", lambda _: None)
-    monkeypatch.setattr(snapshot.ax, "children", lambda el: el.get("kids", []))
     monkeypatch.setattr(snapshot.ax, "role", lambda el: el.get("role"))
     monkeypatch.setattr(snapshot.ax, "desc", lambda el: el.get("desc"))
-    monkeypatch.setattr(snapshot.ax, "attr", lambda el, key: el.get(key))
+    monkeypatch.setattr(snapshot.ax, "attr",
+                        lambda el, key: el.get("kids", []) if key == snapshot.ax.A_CHILDREN else el.get(key))
     monkeypatch.setattr(snapshot.ax, "value", lambda el: el.get("value"))
     monkeypatch.setattr(snapshot.ax, "find", lambda el, **_: el["kids"][0])
     monkeypatch.setattr(snapshot.screen, "element_rect", geometry)
@@ -162,10 +162,10 @@ def test_insert_indices_require_readable_empty_effect_rows(monkeypatch, empty_y,
     monkeypatch.setattr(snapshot.L, "raise_app", lambda *_, **__: True)
     monkeypatch.setattr(snapshot.L, "owns_point", lambda *_: True)
     monkeypatch.setattr(snapshot.time, "sleep", lambda _: None)
-    monkeypatch.setattr(snapshot.ax, "children", lambda el: el.get("kids", []))
     monkeypatch.setattr(snapshot.ax, "role", lambda el: el.get("role"))
     monkeypatch.setattr(snapshot.ax, "desc", lambda el: el.get("desc"))
-    monkeypatch.setattr(snapshot.ax, "attr", lambda el, key: el.get(key))
+    monkeypatch.setattr(snapshot.ax, "attr",
+                        lambda el, key: el.get("kids", []) if key == snapshot.ax.A_CHILDREN else el.get(key))
     monkeypatch.setattr(snapshot.ax, "value", lambda el: el.get("value"))
     monkeypatch.setattr(snapshot.ax, "find", lambda el, **_: el["kids"][0])
 
